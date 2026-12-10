@@ -18,9 +18,12 @@ use std::rc::Rc;
 mod battery;
 mod bluetooth;
 mod bluez;
+mod brightness;
+mod caffeine;
 mod clock;
 mod compositors;
 mod config;
+mod control_centre;
 mod dither;
 mod ipc;
 mod keyboard;
@@ -32,6 +35,7 @@ mod nm;
 mod notifyd;
 mod outputs;
 mod pulse;
+mod session;
 mod theme;
 mod toasts;
 mod upower;
@@ -167,6 +171,7 @@ struct Bars {
     state: Entity<NiriState>,
     /// Also keeps the notification daemon alive for the life of the app.
     toasts: Entity<toasts::Toasts>,
+    centre: Entity<control_centre::ControlCentre>,
     windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
 }
 
@@ -311,6 +316,10 @@ fn run_command(command: ipc::Command, cx: &mut App) {
         ipc::Command::Dismiss => toasts.update(cx, toasts::Toasts::dismiss_newest),
         ipc::Command::DismissAll => toasts.update(cx, toasts::Toasts::dismiss_all),
         ipc::Command::Dnd => toasts.update(cx, toasts::Toasts::toggle_dnd),
+        ipc::Command::ControlCentre => {
+            let centre = cx.global::<Bars>().centre.clone();
+            centre.update(cx, control_centre::ControlCentre::toggle);
+        }
         ipc::Command::Reload => {
             if let Err(error) = reload(cx) {
                 eprintln!("reload failed: {error}");
@@ -367,9 +376,11 @@ fn start(cx: &mut App) {
 
     let state = cx.new(NiriState::new);
     let toasts = cx.new(|cx| toasts::Toasts::new(state.clone(), cx));
+    let centre = cx.new(|_| control_centre::ControlCentre::new(state.clone(), toasts.clone()));
     cx.set_global(Bars {
         state,
         toasts,
+        centre,
         windows: HashMap::new(),
     });
 

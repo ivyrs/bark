@@ -1,5 +1,5 @@
 use crate::Settings;
-use crate::mpris::{self, Playing, Track};
+use crate::mpris::{self, Playing, Status, Track};
 use crate::theme::{BORDER, MUTED, TEXT};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -7,12 +7,24 @@ use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
 };
 
-/// The first playing track whose player isn't ignored.
+/// The bar's track: the first playing one whose player isn't ignored.
 fn choose<'a>(playing: &'a [Playing], ignore: &[String]) -> Option<&'a Track> {
     playing
         .iter()
-        .find(|entry| !mpris::is_ignored(&entry.player, ignore))
+        .find(|entry| entry.status == Status::Playing && !mpris::is_ignored(&entry.player, ignore))
         .map(|entry| &entry.track)
+}
+
+/// The panel's player: a playing one, else a paused one to resume.
+pub fn for_panel<'a>(players: &'a [Playing], ignore: &[String]) -> Option<&'a Playing> {
+    let visible = || {
+        players
+            .iter()
+            .filter(|p| !mpris::is_ignored(&p.player, ignore))
+    };
+    visible()
+        .find(|p| p.status == Status::Playing)
+        .or_else(|| visible().find(|p| p.status == Status::Paused))
 }
 
 /// `Artist — Title`, or the title alone.
@@ -113,18 +125,47 @@ mod tests {
         let track = Track {
             artist: Some("Boards of Canada".to_owned()),
             title: "Roygbiv".to_owned(),
+            art: None,
         };
         assert_eq!(format_track(&track), "Boards of Canada — Roygbiv");
     }
 
-    fn playing(player: &str, title: &str) -> Playing {
+    fn entry(player: &str, status: Status, title: &str) -> Playing {
         Playing {
             player: format!("org.mpris.MediaPlayer2.{player}"),
+            status,
             track: Track {
                 artist: None,
                 title: title.to_owned(),
+                art: None,
             },
         }
+    }
+
+    fn playing(player: &str, title: &str) -> Playing {
+        entry(player, Status::Playing, title)
+    }
+
+    #[test]
+    fn bar_ignores_paused_players() {
+        let all = vec![entry("lark", Status::Paused, "song")];
+        assert_eq!(choose(&all, &[]), None);
+    }
+
+    #[test]
+    fn panel_prefers_playing_then_paused() {
+        let all = vec![
+            entry("feishin", Status::Paused, "paused song"),
+            entry("lark", Status::Playing, "playing song"),
+        ];
+        let title = |p: Option<&Playing>| p.map(|p| p.track.title.clone());
+        assert_eq!(title(for_panel(&all, &[])), Some("playing song".to_owned()));
+        assert_eq!(
+            title(for_panel(&all[..1], &[])),
+            Some("paused song".to_owned())
+        );
+        let ignore = vec!["feishin".to_owned()];
+        assert_eq!(title(for_panel(&all[..1], &ignore)), None);
     }
 
     #[test]
@@ -147,6 +188,7 @@ mod tests {
         let track = Track {
             artist: None,
             title: "Roygbiv".to_owned(),
+            art: None,
         };
         assert_eq!(format_track(&track), "Roygbiv");
     }

@@ -1,15 +1,14 @@
 use crate::Settings;
 use crate::dither;
-use crate::niri_state::NiriState;
+use crate::niri_state::{self, NiriState};
 use crate::notifyd::{self, CloseReason, Daemon, Event, Expire, Notification, Urgency};
-use crate::outputs;
 use crate::theme::{ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, MONO_FONT, MUTED, SANS_FONT, TEXT};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, Size, Styled, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    AnyWindowHandle, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, Size, Styled, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
@@ -368,7 +367,7 @@ impl Toasts {
                 origin: point(px(0.), px(0.)),
                 size: Size::new(px(WIDTH), px(stack_height(self.stack.visible().len()))),
             })),
-            display_id: focused_display(&self.state, cx),
+            display_id: niri_state::focused_display(&self.state, cx),
             app_id: Some("rs.ivy.bark".to_owned()),
             window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::LayerShell(LayerShellOptions {
@@ -402,23 +401,6 @@ impl Toasts {
         })
         .detach();
     }
-}
-
-/// The display niri's focused workspace is on, if it can be matched.
-fn focused_display(state: &Entity<NiriState>, cx: &App) -> Option<DisplayId> {
-    let snapshot = state.read(cx).snapshot()?;
-    let output = snapshot
-        .workspaces
-        .iter()
-        .find(|ws| ws.is_focused)?
-        .output
-        .as_deref()?;
-    let wanted = outputs::output_uuid(output);
-
-    cx.displays()
-        .into_iter()
-        .find(|display| display.uuid().ok() == Some(wanted))
-        .map(|display| display.id())
 }
 
 /// The toast window's root view.

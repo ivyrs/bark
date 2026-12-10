@@ -2,7 +2,9 @@
 //! gradient would otherwise be drawn smoothly.
 
 use crate::theme::DITHER_RAMP;
-use gpui::{Bounds, IntoElement, Styled, canvas, fill, point, px, rgb, size};
+use gpui::{Bounds, IntoElement, Pixels, Styled, canvas, fill, point, px, rgb, size};
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// Standard 8x8 Bayer threshold matrix.
 const BAYER8: [[u8; 8]; 8] = [
@@ -113,6 +115,77 @@ pub fn strip(fill_to: f32) -> impl IntoElement {
     )
     .w_full()
     .h(px(4.))
+}
+
+/// Paints `values` (row-major, `columns` wide, each `0.0..=1.0`) as dithered
+/// cells of `cell` pixels.
+#[allow(clippy::cast_precision_loss)] // cell counts are tiny
+pub fn grid(columns: usize, values: Vec<f32>, cell: f32) -> impl IntoElement {
+    let rows = values.len().checked_div(columns).unwrap_or(0);
+
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<_>, (), window, _| {
+            for (index, value) in values.iter().enumerate() {
+                let (row, column) = (index / columns.max(1), index % columns.max(1));
+                let shade = DITHER_RAMP[level(*value, column, row, DITHER_RAMP.len())];
+                let origin = point(
+                    bounds.origin.x + px(column as f32 * cell),
+                    bounds.origin.y + px(row as f32 * cell),
+                );
+                window.paint_quad(fill(
+                    Bounds::new(origin, size(px(cell), px(cell))),
+                    rgb(shade),
+                ));
+            }
+        },
+    )
+    .w(px(columns as f32 * cell))
+    .h(px(rows as f32 * cell))
+}
+
+/// A full-width dithered slider filled to `fill_to`, with a bright handle.
+/// Writes its painted bounds to `bounds_out` so drags can be mapped to it.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)] // cell counts are tiny and non-negative
+pub fn slider(fill_to: f32, bounds_out: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+    let fill_to = fill_to.clamp(0.0, 1.0);
+
+    canvas(
+        move |bounds, _, _| bounds_out.set(Some(bounds)),
+        move |bounds: Bounds<_>, (), window, _| {
+            let columns = (f32::from(bounds.size.width) / METER_CELL).floor().max(1.0) as usize;
+            let rows = (f32::from(bounds.size.height) / METER_CELL)
+                .floor()
+                .max(1.0) as usize;
+            let handle = (fill_to * columns as f32) as usize;
+
+            for row in 0..rows {
+                for column in 0..columns {
+                    let u = (column as f32 + 0.5) / columns as f32;
+                    let value = if column == handle.min(columns - 1) {
+                        1.0
+                    } else if u < fill_to {
+                        0.55 + 0.38 * (u / fill_to)
+                    } else {
+                        0.1
+                    };
+                    let shade = DITHER_RAMP[level(value, column, row, DITHER_RAMP.len())];
+                    let origin = point(
+                        bounds.origin.x + px(column as f32 * METER_CELL),
+                        bounds.origin.y + px(row as f32 * METER_CELL),
+                    );
+                    let cell = Bounds::new(origin, size(px(METER_CELL), px(METER_CELL)));
+                    window.paint_quad(fill(cell, rgb(shade)));
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(px(12.))
 }
 
 #[cfg(test)]

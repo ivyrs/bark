@@ -1,7 +1,8 @@
 use crate::compositors::niri::{self, Snapshot};
+use crate::outputs;
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::Context;
+use gpui::{App, Context, DisplayId, Entity};
 use std::thread;
 
 /// niri's state, shared by every bar. Owns the single event stream.
@@ -50,4 +51,21 @@ impl NiriState {
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
     }
+}
+
+/// The display niri's focused workspace is on, if it can be matched.
+pub fn focused_display(state: &Entity<NiriState>, cx: &App) -> Option<DisplayId> {
+    let snapshot = state.read(cx).snapshot()?;
+    let output = snapshot
+        .workspaces
+        .iter()
+        .find(|ws| ws.is_focused)?
+        .output
+        .as_deref()?;
+    let wanted = outputs::output_uuid(output);
+
+    cx.displays()
+        .into_iter()
+        .find(|display| display.uuid().ok() == Some(wanted))
+        .map(|display| display.id())
 }

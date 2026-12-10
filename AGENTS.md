@@ -18,6 +18,10 @@ abstractions.
   `QuitMode::Explicit`: closing every bar must not quit it.
 - `src/config.rs`: `~/.config/bark/config.toml` (GPUI-free, serde + toml).
 - `src/ipc.rs`: the `rs.ivy.Bark` D-Bus interface behind `bark msg` (GPUI-free).
+- `src/control_centre.rs`: the control centre panel (overlay surface under the
+  bar; toggles, sliders, media card, session actions).
+- `src/brightness.rs`, `src/caffeine.rs`, `src/session.rs`: GPUI-free helpers
+  for the panel (logind backlight, swayidle unit, logout/suspend/power).
 - `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.
 - `src/dither.rs`: ordered (Bayer) dithering and the dithered meter element.
 - `src/clock.rs`: clock view and its timer task.

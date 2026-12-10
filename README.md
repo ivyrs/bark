@@ -40,6 +40,7 @@ bark msg dismiss       # close the newest notification
 bark msg dismiss-all
 bark msg dnd           # toggle do-not-disturb
 bark msg reload        # re-read the config
+bark msg control-centre  # open or close the control centre
 ```
 
 ## config

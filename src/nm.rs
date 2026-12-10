@@ -22,6 +22,12 @@ trait NetworkManager {
 
     #[zbus(property)]
     fn active_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+
+    #[zbus(property)]
+    fn wireless_enabled(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn set_wireless_enabled(&self, enabled: bool) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -72,6 +78,8 @@ pub enum Link {
 pub struct Network {
     pub link: Link,
     pub vpn: bool,
+    /// The Wi-Fi radio is on.
+    pub wireless: bool,
 }
 
 /// Classifies `NetworkManager`'s connection type.
@@ -135,6 +143,7 @@ async fn read(connection: &Connection) -> Result<Network> {
         .build()
         .await?;
 
+    let wireless = manager.wireless_enabled().await?;
     let mut vpn = false;
     for path in manager.active_connections().await? {
         let candidate = active(connection, path).await?;
@@ -148,6 +157,7 @@ async fn read(connection: &Connection) -> Result<Network> {
         return Ok(Network {
             link: Link::Offline,
             vpn,
+            wireless,
         });
     }
 
@@ -162,6 +172,7 @@ async fn read(connection: &Connection) -> Result<Network> {
     Ok(Network {
         link: link(&kind, primary.id().await?, strength),
         vpn,
+        wireless,
     })
 }
 
@@ -194,6 +205,16 @@ pub async fn watch_network(sender: &UnboundedSender<Option<Network>>) -> Result<
     }
 
     Err(eyre!("NetworkManager stopped sending changes"))
+}
+
+/// Turns the Wi-Fi radio on or off.
+pub async fn set_wireless(enabled: bool) -> Result<()> {
+    let connection = Connection::system().await?;
+    NetworkManagerProxy::new(&connection)
+        .await?
+        .set_wireless_enabled(enabled)
+        .await?;
+    Ok(())
 }
 
 fn send(sender: &UnboundedSender<Option<Network>>, network: Option<Network>) -> Result<()> {

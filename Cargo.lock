@@ -503,11 +503,13 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "image",
  "jiff",
  "niri-ipc",
  "pulseaudio",
  "serde",
  "toml 1.1.6+spec-1.1.0",
+ "url",
  "uuid",
  "zbus 6.6.0",
 ]

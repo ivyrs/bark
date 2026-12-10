@@ -4,7 +4,7 @@ use jiff::Zoned;
 use std::time::Duration;
 
 /// Splits a time into the bar's two parts: `18:22` and `THU 10 DEC`.
-fn format_clock(time: &Zoned) -> (String, String) {
+pub fn format_clock(time: &Zoned) -> (String, String) {
     let clock = time.strftime("%H:%M").to_string();
     let date = time.strftime("%a %-d %b").to_string().to_uppercase();
     (clock, date)

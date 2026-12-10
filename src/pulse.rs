@@ -20,6 +20,12 @@ pub struct Volume {
     pub muted: bool,
 }
 
+/// The raw volume for a percentage of `Volume::NORM`.
+fn percent_to_raw(percent: u32) -> u32 {
+    let raw = u64::from(protocol::Volume::NORM.as_u32()) * u64::from(percent) / 100;
+    u32::try_from(raw).unwrap_or(u32::MAX)
+}
+
 /// Mean channel volume as a percentage of `Volume::NORM`, rounded.
 fn percent(volumes: &[protocol::Volume]) -> u32 {
     let channels = u64::try_from(volumes.len()).unwrap_or(u64::MAX);
@@ -53,8 +59,64 @@ fn current(client: &Client) -> Result<Option<Volume>> {
     })
 }
 
+/// Sets every channel of the default sink to `percent`. Blocks briefly.
+pub fn set_volume(percent: u32) -> Result<()> {
+    let (mut socket, version) = connect()?;
+
+    protocol::write_command_message(socket.get_mut(), 2, &Command::GetServerInfo, version)?;
+    let (_, server) = protocol::read_reply_message::<protocol::ServerInfo>(&mut socket, version)?;
+    let name = server
+        .default_sink_name
+        .ok_or_else(|| eyre!("there is no default sink"))?;
+
+    protocol::write_command_message(
+        socket.get_mut(),
+        3,
+        &Command::GetSinkInfo(protocol::GetSinkInfo {
+            index: None,
+            name: Some(name.clone()),
+        }),
+        version,
+    )?;
+    let (_, sink) = protocol::read_reply_message::<protocol::SinkInfo>(&mut socket, version)?;
+
+    let mut volume = protocol::ChannelVolume::empty();
+    let level = protocol::Volume::from_u32_clamped(percent_to_raw(percent));
+    for _ in sink.cvolume.channels() {
+        volume.push(level);
+    }
+
+    protocol::write_command_message(
+        socket.get_mut(),
+        4,
+        &Command::SetSinkVolume(protocol::SetDeviceVolumeParams {
+            device_index: None,
+            device_name: Some(name),
+            volume,
+        }),
+        version,
+    )?;
+    protocol::read_ack_message(&mut socket)?;
+    Ok(())
+}
+
 /// Opens a second connection that only receives sink and server events.
 fn subscribe() -> Result<(BufReader<UnixStream>, u16)> {
+    let (mut socket, version) = connect()?;
+
+    protocol::write_command_message(
+        socket.get_mut(),
+        2,
+        &Command::Subscribe(SubscriptionMask::SINK | SubscriptionMask::SERVER),
+        version,
+    )?;
+    protocol::read_ack_message(&mut socket)?;
+
+    Ok((socket, version))
+}
+
+/// Connects and authenticates to the server.
+fn connect() -> Result<(BufReader<UnixStream>, u16)> {
     let path = pulseaudio::socket_path_from_env().ok_or_else(|| eyre!("PulseAudio not found"))?;
     let mut socket = BufReader::new(UnixStream::connect(path)?);
     let cookie = pulseaudio::cookie_path_from_env()
@@ -80,14 +142,6 @@ fn subscribe() -> Result<(BufReader<UnixStream>, u16)> {
     props.set(protocol::Prop::ApplicationName, CString::from(c"bark"));
     protocol::write_command_message(socket.get_mut(), 1, &Command::SetClientName(props), version)?;
     protocol::read_reply_message::<SetClientNameReply>(&mut socket, version)?;
-
-    protocol::write_command_message(
-        socket.get_mut(),
-        2,
-        &Command::Subscribe(SubscriptionMask::SINK | SubscriptionMask::SERVER),
-        version,
-    )?;
-    protocol::read_ack_message(&mut socket)?;
 
     Ok((socket, version))
 }
@@ -134,6 +188,14 @@ fn send(sender: &UnboundedSender<Option<Volume>>, volume: Option<Volume>) -> Res
 mod tests {
     use super::*;
     use pulseaudio::protocol::Volume as Raw;
+
+    #[test]
+    fn percent_to_raw_round_trips() {
+        assert_eq!(percent_to_raw(100), Raw::NORM.as_u32());
+        assert_eq!(percent_to_raw(0), 0);
+        let raw = Raw::from_u32_clamped(percent_to_raw(62));
+        assert_eq!(percent(&[raw]), 62);
+    }
 
     #[test]
     fn full_scale_is_100() {

@@ -17,7 +17,7 @@ fn bluetooth_value(names: &[String]) -> Option<String> {
 }
 
 pub struct BluetoothState {
-    pub names: Vec<String>,
+    pub bluetooth: bluez::Bluetooth,
 }
 
 impl BluetoothState {
@@ -32,9 +32,9 @@ impl BluetoothState {
         .detach();
 
         cx.spawn(async move |this, cx| {
-            while let Some(names) = receiver.next().await {
+            while let Some(bluetooth) = receiver.next().await {
                 let updated = this.update(cx, |this, cx| {
-                    this.names = names;
+                    this.bluetooth = bluetooth;
                     cx.notify();
                 });
 
@@ -44,13 +44,15 @@ impl BluetoothState {
             }
 
             let _ = this.update(cx, |this, cx| {
-                this.names.clear();
+                this.bluetooth = bluez::Bluetooth::default();
                 cx.notify();
             });
         })
         .detach();
 
-        Self { names: Vec::new() }
+        Self {
+            bluetooth: bluez::Bluetooth::default(),
+        }
     }
 }
 
@@ -68,7 +70,7 @@ impl Bluetooth {
 
 impl Render for Bluetooth {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(value) = bluetooth_value(&self.state.read(cx).names) else {
+        let Some(value) = bluetooth_value(&self.state.read(cx).bluetooth.devices) else {
             return div();
         };
 

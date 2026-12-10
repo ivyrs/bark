@@ -22,19 +22,47 @@ trait Player {
 
     #[zbus(property)]
     fn metadata(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
+
+    fn previous(&self) -> zbus::Result<()>;
+    fn play_pause(&self) -> zbus::Result<()>;
+    fn next(&self) -> zbus::Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Playing,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Previous,
+    PlayPause,
+    Next,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
     pub artist: Option<String>,
     pub title: String,
+    /// `mpris:artUrl`, when the player gives one.
+    pub art: Option<String>,
 }
 
-/// A playing track and the player's bus name.
+/// A player's track, its status and the player's bus name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playing {
     pub player: String,
+    pub status: Status,
     pub track: Track,
+}
+
+fn status(text: &str) -> Option<Status> {
+    match text {
+        "Playing" => Some(Status::Playing),
+        "Paused" => Some(Status::Paused),
+        _ => None,
+    }
 }
 
 /// `playerctld` only mirrors other players, so it never counts; the rest are
@@ -48,7 +76,11 @@ pub fn is_ignored(bus_name: &str, ignore: &[String]) -> bool {
 fn track(title: Option<String>, artists: &[String]) -> Option<Track> {
     let title = title.filter(|title| !title.trim().is_empty())?;
     let artist = (!artists.is_empty()).then(|| artists.join(", "));
-    Some(Track { artist, title })
+    Some(Track {
+        artist,
+        title,
+        art: None,
+    })
 }
 
 fn read_track(metadata: &HashMap<String, OwnedVariant>) -> Option<Track> {
@@ -60,25 +92,45 @@ fn read_track(metadata: &HashMap<String, OwnedVariant>) -> Option<Track> {
         .and_then(|value| Vec::<String>::try_from(value.clone()).ok())
         .unwrap_or_default();
 
-    track(title, &artists)
+    let art = metadata
+        .get("mpris:artUrl")
+        .and_then(|value| String::try_from(value.clone()).ok())
+        .filter(|url| !url.is_empty());
+
+    track(title, &artists).map(|track| Track { art, ..track })
 }
 
-/// The track of one player, if that player is playing.
-async fn playing_track(connection: &Connection, name: &str) -> Result<Option<Track>> {
-    let player = PlayerProxy::builder(connection)
+async fn player(connection: &Connection, name: &str) -> Result<PlayerProxy<'static>> {
+    Ok(PlayerProxy::builder(connection)
         .destination(name.to_owned())
         .cache_properties(CacheProperties::No)
         .build()
-        .await?;
-
-    if player.playback_status().await? != "Playing" {
-        return Ok(None);
-    }
-
-    Ok(read_track(&player.metadata().await?))
+        .await?)
 }
 
-/// Every player that is playing, with its bus name, sorted by name.
+/// One player's status and track, if it is playing or paused.
+async fn player_track(connection: &Connection, name: &str) -> Result<Option<(Status, Track)>> {
+    let player = player(connection, name).await?;
+    let Some(status) = status(&player.playback_status().await?) else {
+        return Ok(None);
+    };
+
+    Ok(read_track(&player.metadata().await?).map(|track| (status, track)))
+}
+
+/// Sends `control` to the player on `bus_name`.
+pub async fn control(bus_name: &str, control: Control) -> Result<()> {
+    let connection = Connection::session().await?;
+    let player = player(&connection, bus_name).await?;
+    match control {
+        Control::Previous => player.previous().await?,
+        Control::PlayPause => player.play_pause().await?,
+        Control::Next => player.next().await?,
+    }
+    Ok(())
+}
+
+/// Every player that is playing or paused, with its bus name, sorted by name.
 async fn now_playing(connection: &Connection, bus: &DBusProxy<'_>) -> Result<Vec<Playing>> {
     let mut playing = Vec::new();
 
@@ -89,9 +141,10 @@ async fn now_playing(connection: &Connection, bus: &DBusProxy<'_>) -> Result<Vec
         }
 
         // A player that doesn't answer is skipped; the others still count.
-        if let Ok(Some(track)) = playing_track(connection, name).await {
+        if let Ok(Some((status, track))) = player_track(connection, name).await {
             playing.push(Playing {
                 player: name.to_owned(),
+                status,
                 track,
             });
         }
@@ -170,6 +223,13 @@ mod tests {
     #[test]
     fn playerctld_is_always_ignored() {
         assert!(is_ignored("org.mpris.MediaPlayer2.playerctld", &[]));
+    }
+
+    #[test]
+    fn statuses() {
+        assert_eq!(status("Playing"), Some(Status::Playing));
+        assert_eq!(status("Paused"), Some(Status::Paused));
+        assert_eq!(status("Stopped"), None);
     }
 
     #[test]

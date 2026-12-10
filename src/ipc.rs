@@ -13,10 +13,11 @@ pub enum Command {
     DismissAll,
     Dnd,
     Reload,
+    ControlCentre,
 }
 
 impl Command {
-    pub const USAGE: &str = "usage: bark msg <dismiss|dismiss-all|dnd|reload>";
+    pub const USAGE: &str = "usage: bark msg <dismiss|dismiss-all|dnd|reload|control-centre>";
 
     pub fn parse(arg: &str) -> Option<Self> {
         match arg {
@@ -24,6 +25,7 @@ impl Command {
             "dismiss-all" => Some(Self::DismissAll),
             "dnd" => Some(Self::Dnd),
             "reload" => Some(Self::Reload),
+            "control-centre" => Some(Self::ControlCentre),
             _ => None,
         }
     }
@@ -34,6 +36,7 @@ impl Command {
             Self::DismissAll => "DismissAll",
             Self::Dnd => "ToggleDnd",
             Self::Reload => "Reload",
+            Self::ControlCentre => "ToggleControlCentre",
         }
     }
 }
@@ -68,6 +71,10 @@ impl Server {
 
     fn toggle_dnd(&self) -> fdo::Result<()> {
         self.run(Command::Dnd)
+    }
+
+    fn toggle_control_centre(&self) -> fdo::Result<()> {
+        self.run(Command::ControlCentre)
     }
 
     async fn reload(&self) -> fdo::Result<()> {
@@ -124,6 +131,10 @@ mod tests {
         assert_eq!(Command::parse("dismiss-all"), Some(Command::DismissAll));
         assert_eq!(Command::parse("dnd"), Some(Command::Dnd));
         assert_eq!(Command::parse("reload"), Some(Command::Reload));
+        assert_eq!(
+            Command::parse("control-centre"),
+            Some(Command::ControlCentre)
+        );
         assert_eq!(Command::parse("launch"), None);
     }
 }

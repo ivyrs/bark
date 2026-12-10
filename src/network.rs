@@ -111,7 +111,11 @@ mod tests {
     use super::*;
 
     fn state(link: Link) -> State {
-        State { link, vpn: false }
+        State {
+            link,
+            vpn: false,
+            wireless: true,
+        }
     }
 
     #[test]

@@ -78,6 +78,43 @@ pub fn meter(fill_to: f32) -> impl IntoElement {
     .h(px(METER_ROWS as f32 * METER_CELL))
 }
 
+/// A full-width dithered strip, filled from the left to `fill_to`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)] // cell counts are tiny and non-negative
+pub fn strip(fill_to: f32) -> impl IntoElement {
+    let fill_to = fill_to.clamp(0.0, 1.0);
+
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<_>, (), window, _| {
+            let columns = (f32::from(bounds.size.width) / METER_CELL).floor().max(1.0) as usize;
+            let rows = (f32::from(bounds.size.height) / METER_CELL)
+                .floor()
+                .max(1.0) as usize;
+
+            for row in 0..rows {
+                for column in 0..columns {
+                    let u = (column as f32 + 0.5) / columns as f32;
+                    let value = if u < fill_to { 0.55 + 0.35 * u } else { 0.1 };
+                    let shade = DITHER_RAMP[level(value, column, row, DITHER_RAMP.len())];
+
+                    let origin = point(
+                        bounds.origin.x + px(column as f32 * METER_CELL),
+                        bounds.origin.y + px(row as f32 * METER_CELL),
+                    );
+                    let cell = Bounds::new(origin, size(px(METER_CELL), px(METER_CELL)));
+                    window.paint_quad(fill(cell, rgb(shade)));
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(px(4.))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

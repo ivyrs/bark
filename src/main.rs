@@ -26,9 +26,11 @@ mod mpris;
 mod network;
 mod niri_state;
 mod nm;
+mod notifyd;
 mod outputs;
 mod pulse;
 mod theme;
+mod toasts;
 mod upower;
 mod volume;
 mod window_title;
@@ -117,6 +119,8 @@ impl Render for Bar {
 /// share. `None` marks a bar whose window is still opening.
 struct Bars {
     state: Entity<NiriState>,
+    /// Kept here so the notification daemon lives as long as the app.
+    _toasts: Entity<toasts::Toasts>,
     windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
 }
 
@@ -230,8 +234,10 @@ fn open_bars(displays: Vec<Rc<dyn PlatformDisplay>>, cx: &mut App) {
 
 fn start(cx: &mut App) {
     let state = cx.new(NiriState::new);
+    let toasts = cx.new(|cx| toasts::Toasts::new(state.clone(), cx));
     cx.set_global(Bars {
         state,
+        _toasts: toasts,
         windows: HashMap::new(),
     });
 

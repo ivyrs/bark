@@ -28,6 +28,9 @@ abstractions.
   state (GPUI-free service) and its view.
 - `src/bluez.rs` / `src/bluetooth.rs`: connected BlueZ devices (GPUI-free
   service) and its view.
+- `src/notifyd.rs` / `src/toasts.rs`: the notification daemon
+  (`org.freedesktop.Notifications`, GPUI-free) and its toast stack and window.
+  It never takes the name from a running daemon.
 - `src/niri_state.rs`: niri state shared by every bar; owns the single niri
   event stream.
 - `src/workspaces.rs`: each bar's per-output workspace view.

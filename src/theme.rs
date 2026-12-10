@@ -17,6 +17,7 @@ pub const MUTED: u32 = 0x009e_9da0;
 pub const ACCENT: u32 = 0x00a1_94d8;
 pub const HIGHLIGHT: u32 = 0x00e7_daff;
 pub const SUPPORT: u32 = 0x00e1_9fd4;
+pub const DANGER: u32 = 0x00ff_9285;
 
 /// Levels used by ordered dithering, darkest first: the canvas, three
 /// accent-tinted steps, the accent, and its highlight.
@@ -30,5 +31,7 @@ pub const DITHER_RAMP: [u32; 6] = [
 ];
 
 pub const MONO_FONT: &str = "Aporetic Sans Mono";
+/// Body text until Sora is bundled.
+pub const SANS_FONT: &str = "Aporetic Sans";
 
 pub const BAR_HEIGHT: f32 = 30.0;

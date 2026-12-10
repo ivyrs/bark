@@ -12,15 +12,17 @@ abstractions.
 
 ## Current structure
 
-- `src/main.rs`: GPUI application, layer-shell window, top-level `Bar` view,
-  and the single-instance lock.
+- `src/main.rs`: GPUI application, one layer-shell bar per display (opened and
+  closed on hotplug), top-level `Bar` view, and the single-instance lock.
 - `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.
 - `src/dither.rs`: ordered (Bayer) dithering and the dithered meter element.
 - `src/clock.rs`: clock view and its timer task.
 - `src/battery.rs`: battery view.
 - `src/upower.rs`: UPower D-Bus client for the battery (GPUI-free, like the
   compositor modules).
-- `src/workspaces.rs`: workspace presentation.
+- `src/workspaces.rs`: shared workspace list (one niri stream) and each bar's
+  per-output workspace view.
+- `src/outputs.rs`: matches GPUI displays to niri outputs by connector name.
 - `src/compositors/niri.rs`: niri IPC and workspace data.
 
 Keep compositor modules free of GPUI concerns. UI modules may consume

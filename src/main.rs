@@ -1,24 +1,30 @@
+use compositors::niri;
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Size, Styled,
-    Window, WindowBounds, WindowKind, WindowOptions, div,
+    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayEvent, DisplayId, Entity, Global,
+    IntoElement, ParentElement, PlatformDisplay, Render, Size, Styled, Window, WindowBounds,
+    WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
 use gpui_platform::application;
+use std::collections::HashMap;
 use std::env;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 mod battery;
 mod clock;
 mod compositors;
 mod dither;
+mod outputs;
 mod theme;
 mod upower;
 mod workspaces;
 
 use theme::BAR_HEIGHT;
+use workspaces::WorkspaceList;
 
 struct Bar {
     clock: Entity<clock::Clock>,
@@ -27,10 +33,10 @@ struct Bar {
 }
 
 impl Bar {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(list: Entity<WorkspaceList>, output: Option<String>, cx: &mut Context<Self>) -> Self {
         Self {
             clock: cx.new(clock::Clock::new),
-            workspaces: cx.new(workspaces::Workspaces::new),
+            workspaces: cx.new(|cx| workspaces::Workspaces::new(list, output, cx)),
             battery: cx.new(battery::Battery::new),
         }
     }
@@ -63,8 +69,17 @@ impl Render for Bar {
     }
 }
 
-fn open_bar(cx: &mut App) {
-    let options = WindowOptions {
+/// Every open bar, keyed by the display it sits on, plus the workspace list
+/// they share. `None` marks a bar whose window is still opening.
+struct Bars {
+    list: Entity<WorkspaceList>,
+    windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
+}
+
+impl Global for Bars {}
+
+fn bar_options(display: DisplayId) -> WindowOptions {
+    WindowOptions {
         titlebar: None,
         // A width of 0 lets the compositor stretch the surface between the
         // left and right anchors.
@@ -72,6 +87,7 @@ fn open_bar(cx: &mut App) {
             origin: point(px(0.), px(0.)),
             size: Size::new(px(0.), px(BAR_HEIGHT)),
         })),
+        display_id: Some(display),
         app_id: Some("rs.ivy.bark".to_owned()),
         kind: WindowKind::LayerShell(LayerShellOptions {
             namespace: "bark".to_owned(),
@@ -82,17 +98,110 @@ fn open_bar(cx: &mut App) {
             ..Default::default()
         }),
         ..Default::default()
-    };
+    }
+}
 
-    let window = cx.open_window(options, |_, cx| cx.new(Bar::new));
+fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
+    let bars = cx.global_mut::<Bars>();
+    if bars.windows.contains_key(&display) {
+        return;
+    }
+    bars.windows.insert(display, None);
+    let list = bars.list.clone();
 
-    // Without a window there is nothing to show, so say why and exit rather
-    // than idle invisibly (e.g. a compositor without wlr-layer-shell).
+    let window = cx.open_window(bar_options(display), |_, cx| {
+        cx.new(|cx| Bar::new(list, output, cx))
+    });
+
+    cx.spawn(async move |cx| match window.await {
+        Ok(handle) => cx.update(|cx| {
+            let handle = AnyWindowHandle::from(handle);
+            match cx.global_mut::<Bars>().windows.get_mut(&display) {
+                Some(slot) => *slot = Some(handle),
+                // The display went away while the window was opening.
+                None => remove_window(handle, cx),
+            }
+        }),
+        Err(error) => cx.update(|cx| {
+            eprintln!("couldn't open a bar on display {display:?}: {error:#}");
+            let bars = cx.global_mut::<Bars>();
+            bars.windows.remove(&display);
+
+            // Without any bar there is nothing to show, so say why and exit
+            // rather than idle invisibly (e.g. no wlr-layer-shell support).
+            if bars.windows.is_empty() {
+                cx.quit();
+            }
+        }),
+    })
+    .detach();
+}
+
+fn remove_window(handle: AnyWindowHandle, cx: &mut App) {
+    // Fails if the compositor already closed the surface; nothing to do then.
+    if handle
+        .update(cx, |_, window, _| window.remove_window())
+        .is_err()
+    {
+        eprintln!("bar window was already closed");
+    }
+}
+
+fn close_bar(display: DisplayId, cx: &mut App) {
+    if let Some(Some(handle)) = cx.global_mut::<Bars>().windows.remove(&display) {
+        remove_window(handle, cx);
+    }
+}
+
+/// Opens a bar on each of `displays`, matched to niri outputs by name.
+fn open_bars(displays: Vec<Rc<dyn PlatformDisplay>>, cx: &mut App) {
+    let names = cx.background_spawn(async { niri::output_names() });
+
     cx.spawn(async move |cx| {
-        if let Err(error) = window.await {
-            eprintln!("couldn't open the bar: {error:#}");
-            cx.update(|cx| cx.quit());
+        let names = names.await.unwrap_or_else(|error| {
+            eprintln!("couldn't list niri outputs: {error}");
+            Vec::new()
+        });
+
+        cx.update(|cx| {
+            for display in displays {
+                let output = display
+                    .uuid()
+                    .ok()
+                    .and_then(|uuid| outputs::output_for(uuid, &names));
+
+                if output.is_none() {
+                    eprintln!(
+                        "no niri output matches display {:?}; showing all workspaces",
+                        display.id()
+                    );
+                }
+
+                open_bar(display.id(), output, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn start(cx: &mut App) {
+    let list = cx.new(WorkspaceList::new);
+    cx.set_global(Bars {
+        list,
+        windows: HashMap::new(),
+    });
+
+    let displays = cx.displays();
+    open_bars(displays, cx);
+
+    cx.observe_displays(|event, cx| match event {
+        DisplayEvent::Added(id) => {
+            if let Some(display) = cx.find_display(id) {
+                open_bars(vec![display], cx);
+            }
         }
+        DisplayEvent::Removed(id) => close_bar(id, cx),
+        _ => {}
     })
     .detach();
 }
@@ -125,5 +234,5 @@ fn main() {
         }
     };
 
-    application().run(open_bar);
+    application().run(start);
 }

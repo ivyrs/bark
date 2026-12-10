@@ -6,6 +6,21 @@ use niri_ipc::{
     state::{EventStreamStatePart, WorkspacesState},
 };
 
+/// Names of the outputs niri currently has, such as `eDP-1`, sorted.
+pub fn output_names() -> Result<Vec<String>> {
+    let mut socket = Socket::connect()?;
+
+    match socket.send(Request::Outputs)? {
+        Ok(Response::Outputs(outputs)) => {
+            let mut names: Vec<_> = outputs.into_keys().collect();
+            names.sort();
+            Ok(names)
+        }
+        Ok(other) => Err(eyre!("unexpected result: {other:?}")),
+        Err(message) => Err(eyre!("niri rejected request: {message}")),
+    }
+}
+
 pub fn watch_workspaces(sender: &UnboundedSender<Vec<Workspace>>) -> Result<()> {
     let mut socket = Socket::connect()?;
 

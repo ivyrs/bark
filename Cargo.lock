@@ -505,6 +505,7 @@ dependencies = [
  "gpui_platform",
  "jiff",
  "niri-ipc",
+ "uuid",
  "zbus 6.6.0",
 ]
 

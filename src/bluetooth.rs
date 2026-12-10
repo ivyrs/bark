@@ -2,7 +2,9 @@ use crate::bluez;
 use crate::theme::{EMPHASIS, MUTED};
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
+};
 
 /// The value after `BT`: the device's name, a count for several, or `None`
 /// (widget hidden) when nothing is connected.
@@ -14,11 +16,11 @@ fn bluetooth_value(names: &[String]) -> Option<String> {
     }
 }
 
-pub struct Bluetooth {
-    names: Vec<String>,
+pub struct BluetoothState {
+    pub names: Vec<String>,
 }
 
-impl Bluetooth {
+impl BluetoothState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (sender, mut receiver) = mpsc::unbounded();
 
@@ -52,9 +54,21 @@ impl Bluetooth {
     }
 }
 
+/// The bar's view of the shared bluetooth state.
+pub struct Bluetooth {
+    state: Entity<BluetoothState>,
+}
+
+impl Bluetooth {
+    pub fn new(state: Entity<BluetoothState>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state }
+    }
+}
+
 impl Render for Bluetooth {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(value) = bluetooth_value(&self.names) else {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(value) = bluetooth_value(&self.state.read(cx).names) else {
             return div();
         };
 

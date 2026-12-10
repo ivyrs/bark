@@ -44,6 +44,18 @@ use futures::channel::mpsc;
 use niri_state::NiriState;
 use theme::BAR_HEIGHT;
 
+/// Each system service watched once, shared by every bar and the panel.
+#[derive(Clone)]
+pub struct Services {
+    pub network: Entity<network::NetworkState>,
+    pub bluetooth: Entity<bluetooth::BluetoothState>,
+    pub volume: Entity<volume::VolumeState>,
+    pub media: Entity<media::MediaState>,
+    pub battery: Entity<battery::BatteryState>,
+}
+
+impl Global for Services {}
+
 /// The loaded config, readable from any view.
 pub struct Settings(pub Config);
 
@@ -71,17 +83,18 @@ impl Bar {
     ) -> Self {
         // The DND tag follows the notification state.
         cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+        let services = cx.global::<Services>().clone();
 
         Self {
             toasts,
             clock: cx.new(clock::Clock::new),
-            media: cx.new(media::Media::new),
+            media: cx.new(|cx| media::Media::new(services.media, cx)),
             workspaces: cx.new(|cx| workspaces::Workspaces::new(state.clone(), output.clone(), cx)),
             title: cx.new(|cx| window_title::WindowTitle::new(state.clone(), output, cx)),
-            network: cx.new(network::Network::new),
-            bluetooth: cx.new(bluetooth::Bluetooth::new),
-            volume: cx.new(volume::Volume::new),
-            battery: cx.new(battery::Battery::new),
+            network: cx.new(|cx| network::Network::new(services.network, cx)),
+            bluetooth: cx.new(|cx| bluetooth::Bluetooth::new(services.bluetooth, cx)),
+            volume: cx.new(|cx| volume::Volume::new(services.volume, cx)),
+            battery: cx.new(|cx| battery::Battery::new(services.battery, cx)),
             keyboard: cx.new(|cx| keyboard::KeyboardLayout::new(state, cx)),
         }
     }
@@ -342,6 +355,15 @@ fn start(cx: &mut App) {
         Config::default()
     });
     cx.set_global(Settings(config));
+
+    let services = Services {
+        network: cx.new(network::NetworkState::new),
+        bluetooth: cx.new(bluetooth::BluetoothState::new),
+        volume: cx.new(volume::VolumeState::new),
+        media: cx.new(media::MediaState::new),
+        battery: cx.new(battery::BatteryState::new),
+    };
+    cx.set_global(services);
 
     let state = cx.new(NiriState::new);
     let toasts = cx.new(|cx| toasts::Toasts::new(state.clone(), cx));

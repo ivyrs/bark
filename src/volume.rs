@@ -3,7 +3,7 @@ use crate::pulse::{self, Volume as Level};
 use crate::theme::{EMPHASIS, MUTED};
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
 use std::thread;
 
 /// The bar's volume label and value, e.g. `("VOL", "62")`.
@@ -25,13 +25,13 @@ fn fill(volume: Level) -> f32 {
     (volume.percent as f32 / 100.0).clamp(0.0, 1.0)
 }
 
-pub struct Volume {
+pub struct VolumeState {
     /// `None` until the server answers, without a default sink, or after the
     /// connection fails.
-    level: Option<Level>,
+    pub level: Option<Level>,
 }
 
-impl Volume {
+impl VolumeState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (sender, mut receiver) = mpsc::unbounded();
 
@@ -65,13 +65,25 @@ impl Volume {
     }
 }
 
+/// The bar's view of the shared volume state.
+pub struct Volume {
+    state: Entity<VolumeState>,
+}
+
+impl Volume {
+    pub fn new(state: Entity<VolumeState>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state }
+    }
+}
+
 impl Render for Volume {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().flex().items_center().gap(px(8.));
         let label =
             |text: &'static str| div().text_color(rgb(MUTED)).text_size(px(11.)).child(text);
 
-        match &self.level {
+        match &self.state.read(cx).level {
             Some(level) => {
                 let (name, value) = volume_parts(*level);
                 let colour = if level.muted { MUTED } else { EMPHASIS };

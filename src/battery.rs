@@ -3,7 +3,9 @@ use crate::theme::{EMPHASIS, MUTED};
 use crate::upower::{self, State};
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
+};
 
 /// The bar's battery label and percentage, e.g. `("BAT", "91%")`.
 fn battery_parts(battery: &upower::Battery) -> (&'static str, String) {
@@ -26,13 +28,13 @@ fn fill(battery: &upower::Battery) -> f32 {
     (battery.percentage / 100.0).clamp(0.0, 1.0) as f32
 }
 
-pub struct Battery {
+pub struct BatteryState {
     /// `None` until `UPower` answers, when there is no battery, or after the
     /// D-Bus connection fails.
-    battery: Option<upower::Battery>,
+    pub battery: Option<upower::Battery>,
 }
 
-impl Battery {
+impl BatteryState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (sender, mut receiver) = mpsc::unbounded();
 
@@ -68,13 +70,25 @@ impl Battery {
     }
 }
 
+/// The bar's view of the shared battery state.
+pub struct Battery {
+    state: Entity<BatteryState>,
+}
+
+impl Battery {
+    pub fn new(state: Entity<BatteryState>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state }
+    }
+}
+
 impl Render for Battery {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().flex().items_center().gap(px(8.));
         let label =
             |text: &'static str| div().text_color(rgb(MUTED)).text_size(px(11.)).child(text);
 
-        match &self.battery {
+        match &self.state.read(cx).battery {
             Some(battery) => {
                 let (name, percent) = battery_parts(battery);
                 row.child(label(name))

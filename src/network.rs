@@ -3,7 +3,9 @@ use crate::nm::{self, Link, Network as State};
 use crate::theme::{ACCENT, EMPHASIS, MUTED};
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
+};
 
 /// The value after `NET`, and the meter fill when there is a signal to show.
 fn network_parts(network: &State) -> (String, Option<f32>) {
@@ -15,12 +17,12 @@ fn network_parts(network: &State) -> (String, Option<f32>) {
     }
 }
 
-pub struct Network {
+pub struct NetworkState {
     /// `None` until `NetworkManager` answers, or when it is unavailable.
-    state: Option<State>,
+    pub state: Option<State>,
 }
 
-impl Network {
+impl NetworkState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (sender, mut receiver) = mpsc::unbounded();
 
@@ -54,15 +56,27 @@ impl Network {
     }
 }
 
+/// The bar's view of the shared network state.
+pub struct Network {
+    state: Entity<NetworkState>,
+}
+
+impl Network {
+    pub fn new(state: Entity<NetworkState>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state }
+    }
+}
+
 impl Render for Network {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div()
             .flex()
             .items_center()
             .gap(px(8.))
             .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child("NET"));
 
-        let Some(state) = &self.state else {
+        let Some(state) = &self.state.read(cx).state else {
             return row.child(div().text_color(rgb(MUTED)).child("--"));
         };
 

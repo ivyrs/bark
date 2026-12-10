@@ -3,7 +3,9 @@ use crate::mpris::{self, Playing, Track};
 use crate::theme::{BORDER, MUTED, TEXT};
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
+};
 
 /// The first playing track whose player isn't ignored.
 fn choose<'a>(playing: &'a [Playing], ignore: &[String]) -> Option<&'a Track> {
@@ -21,11 +23,11 @@ fn format_track(track: &Track) -> String {
     }
 }
 
-pub struct Media {
-    playing: Vec<Playing>,
+pub struct MediaState {
+    pub playing: Vec<Playing>,
 }
 
-impl Media {
+impl MediaState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (sender, mut receiver) = mpsc::unbounded();
 
@@ -63,9 +65,24 @@ impl Media {
     }
 }
 
+/// The bar's view of the shared media state.
+pub struct Media {
+    state: Entity<MediaState>,
+}
+
+impl Media {
+    pub fn new(state: Entity<MediaState>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state }
+    }
+}
+
 impl Render for Media {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(track) = choose(&self.playing, &cx.global::<Settings>().0.media.ignore) else {
+        let Some(track) = choose(
+            &self.state.read(cx).playing,
+            &cx.global::<Settings>().0.media.ignore,
+        ) else {
             return div();
         };
 

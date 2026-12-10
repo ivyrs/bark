@@ -20,6 +20,10 @@ abstractions.
 - `src/battery.rs`: battery view.
 - `src/upower.rs`: UPower D-Bus client for the battery (GPUI-free, like the
   compositor modules).
+- `src/pulse.rs` / `src/volume.rs`: default sink volume over the PulseAudio
+  protocol (GPUI-free service) and its view.
+- `src/mpris.rs` / `src/media.rs`: now playing from MPRIS players (GPUI-free
+  service) and its view.
 - `src/niri_state.rs`: niri state shared by every bar; owns the single niri
   event stream.
 - `src/workspaces.rs`: each bar's per-output workspace view.

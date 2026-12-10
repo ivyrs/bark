@@ -19,10 +19,14 @@ mod clock;
 mod compositors;
 mod dither;
 mod keyboard;
+mod media;
+mod mpris;
 mod niri_state;
 mod outputs;
+mod pulse;
 mod theme;
 mod upower;
+mod volume;
 mod window_title;
 mod workspaces;
 
@@ -31,8 +35,10 @@ use theme::BAR_HEIGHT;
 
 struct Bar {
     clock: Entity<clock::Clock>,
+    media: Entity<media::Media>,
     workspaces: Entity<workspaces::Workspaces>,
     title: Entity<window_title::WindowTitle>,
+    volume: Entity<volume::Volume>,
     battery: Entity<battery::Battery>,
     keyboard: Entity<keyboard::KeyboardLayout>,
 }
@@ -41,8 +47,10 @@ impl Bar {
     fn new(state: Entity<NiriState>, output: Option<String>, cx: &mut Context<Self>) -> Self {
         Self {
             clock: cx.new(clock::Clock::new),
+            media: cx.new(media::Media::new),
             workspaces: cx.new(|cx| workspaces::Workspaces::new(state.clone(), output.clone(), cx)),
             title: cx.new(|cx| window_title::WindowTitle::new(state.clone(), output, cx)),
+            volume: cx.new(volume::Volume::new),
             battery: cx.new(battery::Battery::new),
             keyboard: cx.new(|cx| keyboard::KeyboardLayout::new(state, cx)),
         }
@@ -64,7 +72,15 @@ impl Render for Bar {
             .font_family(theme::MONO_FONT)
             .text_size(px(13.))
             .text_color(rgb(theme::TEXT))
-            .child(div().flex_1().child(self.clock.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(self.clock.clone())
+                    .child(self.media.clone()),
+            )
             .child(
                 div()
                     .flex()
@@ -80,6 +96,7 @@ impl Render for Bar {
                     .justify_end()
                     .items_center()
                     .gap(px(16.))
+                    .child(self.volume.clone())
                     .child(self.battery.clone())
                     .child(self.keyboard.clone()),
             )

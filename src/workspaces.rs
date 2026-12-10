@@ -1,13 +1,10 @@
-use crate::compositors::niri;
+use crate::niri_state::NiriState;
 use crate::theme::{ACCENT, MUTED, STRONG, TEXT};
-use futures::StreamExt;
-use futures::channel::mpsc;
 use gpui::{
     AnyElement, Context, Entity, Hsla, IntoElement, ParentElement, Render, Styled, Window, div, px,
     rgb, transparent_black,
 };
 use niri_ipc::Workspace;
-use std::thread;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Look {
@@ -61,77 +58,29 @@ fn item(workspace: &Workspace) -> impl IntoElement {
         .child(label(workspace))
 }
 
-/// niri's workspaces, shared by every bar. Owns the single event stream.
-pub struct WorkspaceList {
-    /// `None` until niri sends its first update, or after the stream ends.
-    workspaces: Option<Vec<Workspace>>,
-}
-
-impl WorkspaceList {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let (sender, mut receiver) = mpsc::unbounded();
-
-        // niri's event stream blocks, so it gets its own OS thread rather than
-        // a slot on GPUI's executors.
-        thread::spawn(move || {
-            if let Err(error) = niri::watch_workspaces(&sender) {
-                eprintln!("workspace event stream stopped: {error}");
-            }
-        });
-
-        // Awaiting the receiver on the foreground executor wakes the UI only
-        // when niri actually sends something; no polling timer needed.
-        cx.spawn(async move |this, cx| {
-            while let Some(workspaces) = receiver.next().await {
-                let updated = this.update(cx, |this, cx| {
-                    this.workspaces = Some(workspaces);
-                    cx.notify();
-                });
-
-                if updated.is_err() {
-                    return;
-                }
-            }
-
-            // The sender was dropped: the niri thread has stopped.
-            let _ = this.update(cx, |this, cx| {
-                this.workspaces = None;
-                cx.notify();
-            });
-        })
-        .detach();
-
-        Self { workspaces: None }
-    }
-}
-
-/// One bar's view of the workspace list, limited to its output.
+/// One bar's view of niri's workspaces, limited to its output.
 pub struct Workspaces {
-    list: Entity<WorkspaceList>,
+    state: Entity<NiriState>,
     output: Option<String>,
 }
 
 impl Workspaces {
-    pub fn new(
-        list: Entity<WorkspaceList>,
-        output: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        // Re-render whenever the shared list changes.
-        cx.observe(&list, |_, _, cx| cx.notify()).detach();
-        Self { list, output }
+    pub fn new(state: Entity<NiriState>, output: Option<String>, cx: &mut Context<Self>) -> Self {
+        // Re-render whenever niri's state changes.
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state, output }
     }
 }
 
 impl Render for Workspaces {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let element: AnyElement = match &self.list.read(cx).workspaces {
-            Some(workspaces) => div()
+        let element: AnyElement = match self.state.read(cx).snapshot() {
+            Some(snapshot) => div()
                 .flex()
                 .items_center()
                 .gap(px(12.))
                 .children(
-                    on_output(workspaces, self.output.as_deref())
+                    on_output(&snapshot.workspaces, self.output.as_deref())
                         .into_iter()
                         .map(item),
                 )

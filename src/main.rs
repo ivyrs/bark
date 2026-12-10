@@ -18,26 +18,33 @@ mod battery;
 mod clock;
 mod compositors;
 mod dither;
+mod keyboard;
+mod niri_state;
 mod outputs;
 mod theme;
 mod upower;
+mod window_title;
 mod workspaces;
 
+use niri_state::NiriState;
 use theme::BAR_HEIGHT;
-use workspaces::WorkspaceList;
 
 struct Bar {
     clock: Entity<clock::Clock>,
     workspaces: Entity<workspaces::Workspaces>,
+    title: Entity<window_title::WindowTitle>,
     battery: Entity<battery::Battery>,
+    keyboard: Entity<keyboard::KeyboardLayout>,
 }
 
 impl Bar {
-    fn new(list: Entity<WorkspaceList>, output: Option<String>, cx: &mut Context<Self>) -> Self {
+    fn new(state: Entity<NiriState>, output: Option<String>, cx: &mut Context<Self>) -> Self {
         Self {
             clock: cx.new(clock::Clock::new),
-            workspaces: cx.new(|cx| workspaces::Workspaces::new(list, output, cx)),
+            workspaces: cx.new(|cx| workspaces::Workspaces::new(state.clone(), output.clone(), cx)),
+            title: cx.new(|cx| window_title::WindowTitle::new(state.clone(), output, cx)),
             battery: cx.new(battery::Battery::new),
+            keyboard: cx.new(|cx| keyboard::KeyboardLayout::new(state, cx)),
         }
     }
 }
@@ -58,21 +65,31 @@ impl Render for Bar {
             .text_size(px(13.))
             .text_color(rgb(theme::TEXT))
             .child(div().flex_1().child(self.clock.clone()))
-            .child(self.workspaces.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(self.workspaces.clone())
+                    .child(self.title.clone()),
+            )
             .child(
                 div()
                     .flex_1()
                     .flex()
                     .justify_end()
-                    .child(self.battery.clone()),
+                    .items_center()
+                    .gap(px(16.))
+                    .child(self.battery.clone())
+                    .child(self.keyboard.clone()),
             )
     }
 }
 
-/// Every open bar, keyed by the display it sits on, plus the workspace list
-/// they share. `None` marks a bar whose window is still opening.
+/// Every open bar, keyed by the display it sits on, plus the niri state they
+/// share. `None` marks a bar whose window is still opening.
 struct Bars {
-    list: Entity<WorkspaceList>,
+    state: Entity<NiriState>,
     windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
 }
 
@@ -107,10 +124,10 @@ fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
         return;
     }
     bars.windows.insert(display, None);
-    let list = bars.list.clone();
+    let state = bars.state.clone();
 
     let window = cx.open_window(bar_options(display), |_, cx| {
-        cx.new(|cx| Bar::new(list, output, cx))
+        cx.new(|cx| Bar::new(state, output, cx))
     });
 
     cx.spawn(async move |cx| match window.await {
@@ -185,9 +202,9 @@ fn open_bars(displays: Vec<Rc<dyn PlatformDisplay>>, cx: &mut App) {
 }
 
 fn start(cx: &mut App) {
-    let list = cx.new(WorkspaceList::new);
+    let state = cx.new(NiriState::new);
     cx.set_global(Bars {
-        list,
+        state,
         windows: HashMap::new(),
     });
 

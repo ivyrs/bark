@@ -20,8 +20,11 @@ abstractions.
 - `src/battery.rs`: battery view.
 - `src/upower.rs`: UPower D-Bus client for the battery (GPUI-free, like the
   compositor modules).
-- `src/workspaces.rs`: shared workspace list (one niri stream) and each bar's
-  per-output workspace view.
+- `src/niri_state.rs`: niri state shared by every bar; owns the single niri
+  event stream.
+- `src/workspaces.rs`: each bar's per-output workspace view.
+- `src/window_title.rs`: active window title for a bar's output.
+- `src/keyboard.rs`: current keyboard layout label.
 - `src/outputs.rs`: matches GPUI displays to niri outputs by connector name.
 - `src/compositors/niri.rs`: niri IPC and workspace data.
 

@@ -1,8 +1,17 @@
-use crate::mpris::{self, Track};
+use crate::Settings;
+use crate::mpris::{self, Playing, Track};
 use crate::theme::{BORDER, MUTED, TEXT};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+
+/// The first playing track whose player isn't ignored.
+fn choose<'a>(playing: &'a [Playing], ignore: &[String]) -> Option<&'a Track> {
+    playing
+        .iter()
+        .find(|entry| !mpris::is_ignored(&entry.player, ignore))
+        .map(|entry| &entry.track)
+}
 
 /// `Artist — Title`, or the title alone.
 fn format_track(track: &Track) -> String {
@@ -13,8 +22,7 @@ fn format_track(track: &Track) -> String {
 }
 
 pub struct Media {
-    /// `None` when nothing is playing.
-    track: Option<Track>,
+    playing: Vec<Playing>,
 }
 
 impl Media {
@@ -31,9 +39,9 @@ impl Media {
         .detach();
 
         cx.spawn(async move |this, cx| {
-            while let Some(track) = receiver.next().await {
+            while let Some(playing) = receiver.next().await {
                 let updated = this.update(cx, |this, cx| {
-                    this.track = track;
+                    this.playing = playing;
                     cx.notify();
                 });
 
@@ -43,19 +51,21 @@ impl Media {
             }
 
             let _ = this.update(cx, |this, cx| {
-                this.track = None;
+                this.playing.clear();
                 cx.notify();
             });
         })
         .detach();
 
-        Self { track: None }
+        Self {
+            playing: Vec::new(),
+        }
     }
 }
 
 impl Render for Media {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(track) = &self.track else {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(track) = choose(&self.playing, &cx.global::<Settings>().0.media.ignore) else {
             return div();
         };
 
@@ -88,6 +98,31 @@ mod tests {
             title: "Roygbiv".to_owned(),
         };
         assert_eq!(format_track(&track), "Boards of Canada — Roygbiv");
+    }
+
+    fn playing(player: &str, title: &str) -> Playing {
+        Playing {
+            player: format!("org.mpris.MediaPlayer2.{player}"),
+            track: Track {
+                artist: None,
+                title: title.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn chooses_first_not_ignored() {
+        let all = vec![
+            playing("firefox.instance_1", "video"),
+            playing("lark", "song"),
+        ];
+        let ignore = vec!["firefox".to_owned()];
+        assert_eq!(
+            choose(&all, &ignore).map(|t| t.title.as_str()),
+            Some("song")
+        );
+        assert_eq!(choose(&all, &[]).map(|t| t.title.as_str()), Some("video"));
+        assert_eq!(choose(&all[..1], &ignore), None);
     }
 
     #[test]

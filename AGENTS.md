@@ -13,7 +13,11 @@ abstractions.
 ## Current structure
 
 - `src/main.rs`: GPUI application, one layer-shell bar per display (opened and
-  closed on hotplug), top-level `Bar` view, and the single-instance lock.
+  closed on hotplug), top-level `Bar` view, the `Settings` global, `bark msg`
+  handling and reload, and the single-instance lock. Bark sets
+  `QuitMode::Explicit`: closing every bar must not quit it.
+- `src/config.rs`: `~/.config/bark/config.toml` (GPUI-free, serde + toml).
+- `src/ipc.rs`: the `rs.ivy.Bark` D-Bus interface behind `bark msg` (GPUI-free).
 - `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.
 - `src/dither.rs`: ordered (Bayer) dithering and the dithered meter element.
 - `src/clock.rs`: clock view and its timer task.

@@ -1,6 +1,7 @@
+use crate::Settings;
 use crate::dither;
 use crate::niri_state::NiriState;
-use crate::notifyd::{self, CloseReason, Daemon, Event, Notification, Urgency};
+use crate::notifyd::{self, CloseReason, Daemon, Event, Expire, Notification, Urgency};
 use crate::outputs;
 use crate::theme::{ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, MONO_FONT, MUTED, SANS_FONT, TEXT};
 use futures::StreamExt;
@@ -23,6 +24,8 @@ pub const VISIBLE: usize = 3;
 
 pub struct Toast {
     pub note: Notification,
+    /// `None` never expires.
+    pub timeout: Option<Duration>,
     pub arrived: Instant,
     /// When it became visible; its timer runs from here.
     pub shown_at: Option<Instant>,
@@ -37,9 +40,10 @@ pub struct Stack {
 impl Stack {
     /// Adds a toast, or updates the live toast with the same id in place and
     /// restarts its timer.
-    pub fn show(&mut self, note: Notification, now: Instant) {
+    pub fn show(&mut self, note: Notification, timeout: Option<Duration>, now: Instant) {
         if let Some(toast) = self.toasts.iter_mut().find(|t| t.note.id == note.id) {
             toast.note = note;
+            toast.timeout = timeout;
             toast.shown_at = None;
             return;
         }
@@ -48,6 +52,7 @@ impl Stack {
             0,
             Toast {
                 note,
+                timeout,
                 arrived: now,
                 shown_at: None,
             },
@@ -79,7 +84,7 @@ impl Stack {
             let is_visible = index < visible;
             index += 1;
 
-            let due = match (toast.shown_at, toast.note.timeout) {
+            let due = match (toast.shown_at, toast.timeout) {
                 (Some(shown), Some(timeout)) => now >= shown + timeout,
                 _ => false,
             };
@@ -104,6 +109,21 @@ impl Stack {
     }
 }
 
+/// The toast's timeout: the app's, none, or Bark's configured default.
+fn resolve(expire: Expire, default_secs: u64) -> Option<Duration> {
+    match expire {
+        Expire::Default => Some(Duration::from_secs(default_secs)),
+        Expire::Never => None,
+        Expire::After(timeout) => Some(timeout),
+    }
+}
+
+/// Whether do-not-disturb drops this notification (critical ones get
+/// through).
+fn suppressed(dnd: bool, urgency: Urgency) -> bool {
+    dnd && urgency != Urgency::Critical
+}
+
 /// `NOW`, `2M`, `2H`.
 fn age_label(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
@@ -117,7 +137,7 @@ fn age_label(elapsed: Duration) -> String {
 /// Share of the timeout left, `1.0` (full) to `0.0`; always full for toasts
 /// that never expire or haven't been shown yet.
 fn remaining(toast: &Toast, now: Instant) -> f32 {
-    let (Some(shown), Some(timeout)) = (toast.shown_at, toast.note.timeout) else {
+    let (Some(shown), Some(timeout)) = (toast.shown_at, toast.timeout) else {
         return 1.0;
     };
 
@@ -150,6 +170,7 @@ pub struct Toasts {
     daemon: Option<Daemon>,
     window: Slot,
     ticking: bool,
+    dnd: bool,
 }
 
 impl Toasts {
@@ -187,12 +208,22 @@ impl Toasts {
             daemon: None,
             window: Slot::Closed,
             ticking: false,
+            dnd: false,
         }
     }
 
     fn handle(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Show(note) => self.stack.show(note, Instant::now()),
+            Event::Show(note) => {
+                if suppressed(self.dnd, note.urgency) {
+                    self.report_closed(note.id, CloseReason::Expired, cx);
+                    return;
+                }
+
+                let default = cx.global::<Settings>().0.notifications.timeout;
+                let timeout = resolve(note.expire, default);
+                self.stack.show(note, timeout, Instant::now());
+            }
             Event::Close(id) => {
                 if self.stack.close(id) {
                     self.report_closed(id, CloseReason::Closed, cx);
@@ -203,13 +234,38 @@ impl Toasts {
         self.sync(cx);
     }
 
-    /// A click: run the default action if there is one, then dismiss.
-    fn dismiss(&mut self, id: u32, cx: &mut Context<Self>) {
-        let has_default = self
-            .stack
-            .visible()
-            .iter()
-            .any(|toast| toast.note.id == id && toast.note.has_default);
+    pub fn dnd(&self) -> bool {
+        self.dnd
+    }
+
+    pub fn toggle_dnd(&mut self, cx: &mut Context<Self>) {
+        self.dnd = !self.dnd;
+        cx.notify();
+    }
+
+    /// `bark msg dismiss`: close the newest toast without running its action.
+    pub fn dismiss_newest(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.stack.visible().first().map(|toast| toast.note.id) {
+            self.dismiss(id, false, cx);
+        }
+    }
+
+    /// `bark msg dismiss-all`.
+    pub fn dismiss_all(&mut self, cx: &mut Context<Self>) {
+        while let Some(id) = self.stack.visible().first().map(|toast| toast.note.id) {
+            self.dismiss(id, false, cx);
+        }
+    }
+
+    /// Close a toast as dismissed, running its default action first when
+    /// asked (a click) and it has one.
+    fn dismiss(&mut self, id: u32, run_default: bool, cx: &mut Context<Self>) {
+        let has_default = run_default
+            && self
+                .stack
+                .visible()
+                .iter()
+                .any(|toast| toast.note.id == id && toast.note.has_default);
 
         if !self.stack.close(id) {
             return;
@@ -278,7 +334,7 @@ impl Toasts {
                         this.stack
                             .visible()
                             .iter()
-                            .any(|toast| toast.note.timeout.is_some())
+                            .any(|toast| toast.timeout.is_some())
                     })
                     .unwrap_or(false);
                 let interval = if counting { 100 } else { 1000 };
@@ -409,7 +465,7 @@ fn card(toast: &Toast, now: Instant, toasts: Entity<Toasts>) -> impl IntoElement
         .border_1()
         .border_color(rgb(BORDER))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            toasts.update(cx, |toasts, cx| toasts.dismiss(id, cx));
+            toasts.update(cx, |toasts, cx| toasts.dismiss(id, true, cx));
         })
         .child(div().w(px(2.)).h_full().bg(rgb(rule)))
         .child(
@@ -474,16 +530,22 @@ mod tests {
     use super::*;
     use crate::notifyd::Urgency;
 
-    fn note(id: u32, timeout: Option<u64>) -> Notification {
-        Notification {
+    fn note(id: u32, timeout: Option<u64>) -> (Notification, Option<Duration>) {
+        let timeout = timeout.map(Duration::from_secs);
+        let note = Notification {
             id,
             app: "test".to_owned(),
             summary: format!("summary {id}"),
             body: String::new(),
             has_default: false,
             urgency: Urgency::Normal,
-            timeout: timeout.map(Duration::from_secs),
-        }
+            expire: timeout.map_or(Expire::Never, Expire::After),
+        };
+        (note, timeout)
+    }
+
+    fn show(stack: &mut Stack, (note, timeout): (Notification, Option<Duration>), now: Instant) {
+        stack.show(note, timeout, now);
     }
 
     fn ids(stack: &Stack) -> Vec<u32> {
@@ -498,8 +560,8 @@ mod tests {
     fn newest_first() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(5)), t0);
-        stack.show(note(2, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
+        show(&mut stack, note(2, Some(5)), t0);
         assert_eq!(ids(&stack), vec![2, 1]);
     }
 
@@ -508,7 +570,7 @@ mod tests {
         let t0 = Instant::now();
         let mut stack = Stack::default();
         for id in 1..=5 {
-            stack.show(note(id, Some(5)), t0);
+            show(&mut stack, note(id, Some(5)), t0);
         }
         assert_eq!(ids(&stack), vec![5, 4, 3]);
     }
@@ -518,7 +580,7 @@ mod tests {
         let t0 = Instant::now();
         let mut stack = Stack::default();
         for id in 1..=4 {
-            stack.show(note(id, Some(5)), t0);
+            show(&mut stack, note(id, Some(5)), t0);
         }
         stack.tick(t0);
 
@@ -537,12 +599,12 @@ mod tests {
     fn toast_pushed_back_into_the_queue_restarts_its_timer() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
         stack.tick(t0);
 
         // Three newer toasts push 1 out of view at t0 + 1s.
         for id in 2..=4 {
-            stack.show(note(id, Some(5)), t0 + secs(1));
+            show(&mut stack, note(id, Some(5)), t0 + secs(1));
         }
         stack.tick(t0 + secs(1));
         assert_eq!(ids(&stack), vec![4, 3, 2]);
@@ -560,7 +622,7 @@ mod tests {
     fn visible_toast_expires_after_timeout() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
         stack.tick(t0);
         assert_eq!(stack.tick(t0 + secs(4)), Vec::<u32>::new());
         assert_eq!(stack.tick(t0 + secs(5)), vec![1]);
@@ -571,13 +633,13 @@ mod tests {
     fn replace_updates_in_place_and_restarts() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(5)), t0);
-        stack.show(note(2, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
+        show(&mut stack, note(2, Some(5)), t0);
         stack.tick(t0);
 
-        let mut updated = note(1, Some(5));
+        let (mut updated, timeout) = note(1, Some(5));
         updated.summary = "changed".to_owned();
-        stack.show(updated, t0 + secs(4));
+        stack.show(updated, timeout, t0 + secs(4));
         stack.tick(t0 + secs(4));
 
         assert_eq!(ids(&stack), vec![2, 1]);
@@ -590,9 +652,9 @@ mod tests {
     fn replacing_a_gone_toast_adds_it() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
         stack.close(1);
-        stack.show(note(1, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
         assert_eq!(ids(&stack), vec![1]);
     }
 
@@ -600,7 +662,7 @@ mod tests {
     fn never_expiring_stays() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, None), t0);
+        show(&mut stack, note(1, None), t0);
         stack.tick(t0);
         assert_eq!(stack.tick(t0 + secs(3600)), Vec::<u32>::new());
         assert_eq!(ids(&stack), vec![1]);
@@ -610,10 +672,29 @@ mod tests {
     fn close_removes() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(5)), t0);
+        show(&mut stack, note(1, Some(5)), t0);
         assert!(stack.close(1));
         assert!(!stack.close(1));
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn default_uses_configured_timeout() {
+        assert_eq!(resolve(Expire::Default, 8), Some(secs(8)));
+        assert_eq!(resolve(Expire::After(secs(2)), 8), Some(secs(2)));
+    }
+
+    #[test]
+    fn never_is_none() {
+        assert_eq!(resolve(Expire::Never, 8), None);
+    }
+
+    #[test]
+    fn dnd_drops_all_but_critical() {
+        assert!(suppressed(true, Urgency::Normal));
+        assert!(suppressed(true, Urgency::Low));
+        assert!(!suppressed(true, Urgency::Critical));
+        assert!(!suppressed(false, Urgency::Normal));
     }
 
     #[test]
@@ -627,7 +708,7 @@ mod tests {
     fn remaining_runs_down() {
         let t0 = Instant::now();
         let mut stack = Stack::default();
-        stack.show(note(1, Some(10)), t0);
+        show(&mut stack, note(1, Some(10)), t0);
         stack.tick(t0);
         let toast = &stack.visible()[0];
         assert!((remaining(toast, t0 + secs(5)) - 0.5).abs() < 1e-6);

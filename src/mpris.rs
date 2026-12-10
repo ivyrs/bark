@@ -30,11 +30,18 @@ pub struct Track {
     pub title: String,
 }
 
-/// Players Bark never shows: `playerctld` only mirrors other players, and
-/// Firefox is on Ivy's blacklist.
-fn is_ignored(bus_name: &str) -> bool {
+/// A playing track and the player's bus name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playing {
+    pub player: String,
+    pub track: Track,
+}
+
+/// `playerctld` only mirrors other players, so it never counts; the rest are
+/// ignored when their bus name contains a configured entry.
+pub fn is_ignored(bus_name: &str, ignore: &[String]) -> bool {
     let player = bus_name.strip_prefix(PREFIX).unwrap_or(bus_name);
-    player == "playerctld" || player.starts_with("firefox")
+    player == "playerctld" || ignore.iter().any(|entry| player.contains(entry.as_str()))
 }
 
 /// A track from MPRIS metadata; `None` without a usable title.
@@ -71,25 +78,31 @@ async fn playing_track(connection: &Connection, name: &str) -> Result<Option<Tra
     Ok(read_track(&player.metadata().await?))
 }
 
-/// The first playing track among the players on the bus.
-async fn now_playing(connection: &Connection, bus: &DBusProxy<'_>) -> Result<Option<Track>> {
+/// Every player that is playing, with its bus name, sorted by name.
+async fn now_playing(connection: &Connection, bus: &DBusProxy<'_>) -> Result<Vec<Playing>> {
+    let mut playing = Vec::new();
+
     for name in bus.list_names().await? {
         let name = name.as_str();
-        if !name.starts_with(PREFIX) || is_ignored(name) {
+        if !name.starts_with(PREFIX) {
             continue;
         }
 
         // A player that doesn't answer is skipped; the others still count.
         if let Ok(Some(track)) = playing_track(connection, name).await {
-            return Ok(Some(track));
+            playing.push(Playing {
+                player: name.to_owned(),
+                track,
+            });
         }
     }
 
-    Ok(None)
+    playing.sort_by(|a, b| a.player.cmp(&b.player));
+    Ok(playing)
 }
 
-/// Sends what is playing (`None` when nothing is) now and after every change.
-pub async fn watch_media(sender: &UnboundedSender<Option<Track>>) -> Result<()> {
+/// Sends every playing track now and after every change.
+pub async fn watch_media(sender: &UnboundedSender<Vec<Playing>>) -> Result<()> {
     let connection = Connection::session().await?;
     let bus = DBusProxy::new(&connection).await?;
 
@@ -126,9 +139,9 @@ pub async fn watch_media(sender: &UnboundedSender<Option<Track>>) -> Result<()> 
     Err(eyre!("the session bus stopped sending media changes"))
 }
 
-fn send(sender: &UnboundedSender<Option<Track>>, track: Option<Track>) -> Result<()> {
+fn send(sender: &UnboundedSender<Vec<Playing>>, playing: Vec<Playing>) -> Result<()> {
     sender
-        .unbounded_send(track)
+        .unbounded_send(playing)
         .map_err(|_| eyre!("media receiver disconnected"))
 }
 
@@ -136,12 +149,27 @@ fn send(sender: &UnboundedSender<Option<Track>>, track: Option<Track>) -> Result
 mod tests {
     use super::*;
 
+    fn ignore(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&s| s.to_owned()).collect()
+    }
+
     #[test]
-    fn ignores_playerctld_and_firefox() {
-        assert!(is_ignored("org.mpris.MediaPlayer2.playerctld"));
-        assert!(is_ignored("org.mpris.MediaPlayer2.firefox.instance_1_42"));
-        assert!(!is_ignored("org.mpris.MediaPlayer2.lark"));
-        assert!(!is_ignored("org.mpris.MediaPlayer2.chromium.instance3268"));
+    fn configured_players_are_ignored() {
+        let ignore = ignore(&["firefox"]);
+        assert!(is_ignored(
+            "org.mpris.MediaPlayer2.firefox.instance_1_42",
+            &ignore
+        ));
+        assert!(!is_ignored("org.mpris.MediaPlayer2.lark", &ignore));
+        assert!(!is_ignored(
+            "org.mpris.MediaPlayer2.chromium.instance3268",
+            &ignore
+        ));
+    }
+
+    #[test]
+    fn playerctld_is_always_ignored() {
+        assert!(is_ignored("org.mpris.MediaPlayer2.playerctld", &[]));
     }
 
     #[test]

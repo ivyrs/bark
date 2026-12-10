@@ -30,3 +30,32 @@ cargo build --release --locked
 ## hacking
 
 this project uses devenv, so install that then run `devenv shell`
+
+## usage
+
+run `bark`. keybinds talk to the running bark with `bark msg`:
+
+```sh
+bark msg dismiss       # close the newest notification
+bark msg dismiss-all
+bark msg dnd           # toggle do-not-disturb
+bark msg reload        # re-read the config
+```
+
+## config
+
+`~/.config/bark/config.toml` (every key is optional):
+
+```toml
+[bar]
+edge = "top"                 # or "bottom"
+
+[keyboard.labels]
+"English (US)" = "us"
+
+[media]
+ignore = ["firefox"]
+
+[notifications]
+timeout = 5                  # seconds
+```

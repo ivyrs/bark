@@ -9,7 +9,6 @@ use zbus::{Connection, OwnedVariant, connection, interface};
 
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Urgency {
@@ -26,8 +25,15 @@ pub struct Notification {
     pub body: String,
     pub has_default: bool,
     pub urgency: Urgency,
-    /// `None` never expires.
-    pub timeout: Option<Duration>,
+    pub expire: Expire,
+}
+
+/// When a notification asks to expire; `Default` is up to Bark's config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expire {
+    Default,
+    Never,
+    After(Duration),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,15 +50,15 @@ pub enum CloseReason {
     Closed = 3,
 }
 
-fn timeout(expire_timeout: i32, urgency: Urgency) -> Option<Duration> {
+fn expire(expire_timeout: i32, urgency: Urgency) -> Expire {
     if urgency == Urgency::Critical {
-        return None;
+        return Expire::Never;
     }
 
     match expire_timeout {
-        0 => None,
-        ms if ms < 0 => Some(DEFAULT_TIMEOUT),
-        ms => Some(Duration::from_millis(u64::from(ms.unsigned_abs()))),
+        0 => Expire::Never,
+        ms if ms < 0 => Expire::Default,
+        ms => Expire::After(Duration::from_millis(u64::from(ms.unsigned_abs()))),
     }
 }
 
@@ -139,7 +145,7 @@ impl Server {
             body: plain(&body),
             has_default: has_default(&actions),
             urgency,
-            timeout: timeout(expire_timeout, urgency),
+            expire: expire(expire_timeout, urgency),
         };
 
         if self
@@ -226,27 +232,27 @@ mod tests {
     }
 
     #[test]
-    fn default_timeout_is_five_seconds() {
-        assert_eq!(timeout(-1, Urgency::Normal), Some(Duration::from_secs(5)));
+    fn minus_one_is_bark_default() {
+        assert_eq!(expire(-1, Urgency::Normal), Expire::Default);
     }
 
     #[test]
     fn explicit_timeout_in_ms() {
         assert_eq!(
-            timeout(2500, Urgency::Low),
-            Some(Duration::from_millis(2500))
+            expire(2500, Urgency::Low),
+            Expire::After(Duration::from_millis(2500))
         );
     }
 
     #[test]
     fn zero_never_expires() {
-        assert_eq!(timeout(0, Urgency::Normal), None);
+        assert_eq!(expire(0, Urgency::Normal), Expire::Never);
     }
 
     #[test]
     fn critical_never_expires() {
-        assert_eq!(timeout(-1, Urgency::Critical), None);
-        assert_eq!(timeout(3000, Urgency::Critical), None);
+        assert_eq!(expire(-1, Urgency::Critical), Expire::Never);
+        assert_eq!(expire(3000, Urgency::Critical), Expire::Never);
     }
 
     #[test]

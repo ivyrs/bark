@@ -1,7 +1,9 @@
+use crate::Settings;
 use crate::niri_state::NiriState;
 use crate::theme::ACCENT;
 use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, rgb};
 use niri_ipc::KeyboardLayouts;
+use std::collections::HashMap;
 
 /// Short label for an xkb layout name: the first word in its parentheses
 /// (`English (UK, Macintosh)` -> `UK`), else its first three letters.
@@ -24,17 +26,21 @@ fn short_label(name: &str) -> String {
     }
 }
 
-/// The current layout's label, or `None` when there is nothing to switch
-/// between (fewer than two layouts) or niri's index is out of range.
-fn current_label(layouts: &KeyboardLayouts) -> Option<String> {
+/// The current layout's label (a configured one wins), or `None` when there
+/// is nothing to switch between (fewer than two layouts) or niri's index is
+/// out of range.
+fn current_label(layouts: &KeyboardLayouts, labels: &HashMap<String, String>) -> Option<String> {
     if layouts.names.len() < 2 {
         return None;
     }
 
-    layouts
-        .names
-        .get(usize::from(layouts.current_idx))
-        .map(|name| short_label(name))
+    let name = layouts.names.get(usize::from(layouts.current_idx))?;
+    Some(
+        labels
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| short_label(name)),
+    )
 }
 
 /// The current keyboard layout, shown only when there are several.
@@ -56,7 +62,7 @@ impl Render for KeyboardLayout {
             .read(cx)
             .snapshot()
             .and_then(|snapshot| snapshot.keyboard.as_ref())
-            .and_then(current_label);
+            .and_then(|layouts| current_label(layouts, &cx.global::<Settings>().0.keyboard.labels));
 
         div().text_color(rgb(ACCENT)).children(label)
     }
@@ -93,16 +99,35 @@ mod tests {
 
     #[test]
     fn single_layout_is_hidden() {
-        assert_eq!(current_label(&layouts(&["English (US)"], 0)), None);
+        assert_eq!(
+            current_label(&layouts(&["English (US)"], 0), &HashMap::new()),
+            None
+        );
     }
 
     #[test]
     fn current_layout_is_labelled() {
-        assert_eq!(current_label(&layouts(&MINE, 1)).as_deref(), Some("US"));
+        assert_eq!(
+            current_label(&layouts(&MINE, 1), &HashMap::new()).as_deref(),
+            Some("US")
+        );
+    }
+
+    #[test]
+    fn configured_label_wins() {
+        let labels = HashMap::from([("English (US)".to_owned(), "us".to_owned())]);
+        assert_eq!(
+            current_label(&layouts(&MINE, 1), &labels).as_deref(),
+            Some("us")
+        );
+        assert_eq!(
+            current_label(&layouts(&MINE, 0), &labels).as_deref(),
+            Some("UK")
+        );
     }
 
     #[test]
     fn out_of_range_index_is_hidden() {
-        assert_eq!(current_label(&layouts(&MINE, 5)), None);
+        assert_eq!(current_label(&layouts(&MINE, 5), &HashMap::new()), None);
     }
 }

@@ -1,8 +1,9 @@
 use compositors::niri;
+use config::{Config, Edge};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayEvent, DisplayId, Entity, Global,
-    IntoElement, ParentElement, PlatformDisplay, Render, Size, Styled, Window, WindowBounds,
-    WindowKind, WindowOptions, div,
+    IntoElement, ParentElement, PlatformDisplay, QuitMode, Render, Size, Styled, Window,
+    WindowBounds, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
@@ -19,7 +20,9 @@ mod bluetooth;
 mod bluez;
 mod clock;
 mod compositors;
+mod config;
 mod dither;
+mod ipc;
 mod keyboard;
 mod media;
 mod mpris;
@@ -36,8 +39,15 @@ mod volume;
 mod window_title;
 mod workspaces;
 
+use futures::StreamExt;
+use futures::channel::mpsc;
 use niri_state::NiriState;
 use theme::BAR_HEIGHT;
+
+/// The loaded config, readable from any view.
+pub struct Settings(pub Config);
+
+impl Global for Settings {}
 
 struct Bar {
     clock: Entity<clock::Clock>,
@@ -49,11 +59,21 @@ struct Bar {
     volume: Entity<volume::Volume>,
     battery: Entity<battery::Battery>,
     keyboard: Entity<keyboard::KeyboardLayout>,
+    toasts: Entity<toasts::Toasts>,
 }
 
 impl Bar {
-    fn new(state: Entity<NiriState>, output: Option<String>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        state: Entity<NiriState>,
+        toasts: Entity<toasts::Toasts>,
+        output: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The DND tag follows the notification state.
+        cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+
         Self {
+            toasts,
             clock: cx.new(clock::Clock::new),
             media: cx.new(media::Media::new),
             workspaces: cx.new(|cx| workspaces::Workspaces::new(state.clone(), output.clone(), cx)),
@@ -68,17 +88,24 @@ impl Bar {
 }
 
 impl Render for Bar {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // Equivalent of GTK's CenterBox: the two flex_1 sides share the leftover
-        // space equally, so the middle child stays centred on the screen.
-        div()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dnd = self.toasts.read(cx).dnd();
+        let bar = div()
             .size_full()
             .flex()
             .items_center()
             .px(px(16.))
-            .bg(rgb(theme::CANVAS))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::CANVAS));
+
+        // The border faces the windows.
+        let bar = match cx.global::<Settings>().0.bar.edge {
+            Edge::Top => bar.border_b_1(),
+            Edge::Bottom => bar.border_t_1(),
+        };
+
+        // Equivalent of GTK's CenterBox: the two flex_1 sides share the leftover
+        // space equally, so the middle child stays centred on the screen.
+        bar.border_color(rgb(theme::BORDER))
             .font_family(theme::MONO_FONT)
             .text_size(px(13.))
             .text_color(rgb(theme::TEXT))
@@ -106,6 +133,12 @@ impl Render for Bar {
                     .justify_end()
                     .items_center()
                     .gap(px(16.))
+                    .children(dnd.then(|| {
+                        div()
+                            .text_color(rgb(theme::ACCENT))
+                            .text_size(px(11.))
+                            .child("DND")
+                    }))
                     .child(self.network.clone())
                     .child(self.bluetooth.clone())
                     .child(self.volume.clone())
@@ -119,14 +152,19 @@ impl Render for Bar {
 /// share. `None` marks a bar whose window is still opening.
 struct Bars {
     state: Entity<NiriState>,
-    /// Kept here so the notification daemon lives as long as the app.
-    _toasts: Entity<toasts::Toasts>,
+    /// Also keeps the notification daemon alive for the life of the app.
+    toasts: Entity<toasts::Toasts>,
     windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
 }
 
 impl Global for Bars {}
 
-fn bar_options(display: DisplayId) -> WindowOptions {
+fn bar_options(display: DisplayId, edge: Edge) -> WindowOptions {
+    let side = match edge {
+        Edge::Top => Anchor::TOP,
+        Edge::Bottom => Anchor::BOTTOM,
+    };
+
     WindowOptions {
         titlebar: None,
         // A width of 0 lets the compositor stretch the surface between the
@@ -140,7 +178,7 @@ fn bar_options(display: DisplayId) -> WindowOptions {
         kind: WindowKind::LayerShell(LayerShellOptions {
             namespace: "bark".to_owned(),
             layer: Layer::Top,
-            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            anchor: side | Anchor::LEFT | Anchor::RIGHT,
             exclusive_zone: Some(px(BAR_HEIGHT)),
             keyboard_interactivity: KeyboardInteractivity::None,
             ..Default::default()
@@ -156,9 +194,11 @@ fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
     }
     bars.windows.insert(display, None);
     let state = bars.state.clone();
+    let toasts = bars.toasts.clone();
+    let edge = cx.global::<Settings>().0.bar.edge;
 
-    let window = cx.open_window(bar_options(display), |_, cx| {
-        cx.new(|cx| Bar::new(state, output, cx))
+    let window = cx.open_window(bar_options(display, edge), |_, cx| {
+        cx.new(|cx| Bar::new(state, toasts, output, cx))
     });
 
     cx.spawn(async move |cx| match window.await {
@@ -232,14 +272,86 @@ fn open_bars(displays: Vec<Rc<dyn PlatformDisplay>>, cx: &mut App) {
     .detach();
 }
 
+/// Re-reads the config. A broken file keeps the running config and reports
+/// why; an edge change reopens the bars.
+fn reload(cx: &mut App) -> Result<(), String> {
+    let config = config::load().map_err(|error| format!("{error:#}"))?;
+    let edge_changed = config.bar.edge != cx.global::<Settings>().0.bar.edge;
+    cx.set_global(Settings(config));
+
+    if edge_changed {
+        let displays: Vec<_> = cx.global::<Bars>().windows.keys().copied().collect();
+        for display in displays {
+            close_bar(display, cx);
+        }
+        open_bars(cx.displays(), cx);
+    }
+
+    cx.refresh_windows();
+    Ok(())
+}
+
+fn run_command(command: ipc::Command, cx: &mut App) {
+    let toasts = cx.global::<Bars>().toasts.clone();
+
+    match command {
+        ipc::Command::Dismiss => toasts.update(cx, toasts::Toasts::dismiss_newest),
+        ipc::Command::DismissAll => toasts.update(cx, toasts::Toasts::dismiss_all),
+        ipc::Command::Dnd => toasts.update(cx, toasts::Toasts::toggle_dnd),
+        ipc::Command::Reload => {
+            if let Err(error) = reload(cx) {
+                eprintln!("reload failed: {error}");
+            }
+        }
+    }
+}
+
+/// Serves `bark msg` and runs what arrives on the foreground executor.
+fn listen(cx: &mut App) {
+    let (sender, mut requests) = mpsc::unbounded();
+
+    cx.spawn(async move |cx| {
+        // Held for as long as this task runs, so the service stays up.
+        let _connection = match cx.background_spawn(ipc::serve(sender)).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("bark msg won't work: {error}");
+                return;
+            }
+        };
+
+        while let Some(request) = requests.next().await {
+            cx.update(|cx| match request {
+                ipc::Request::Run(command) => run_command(command, cx),
+                ipc::Request::Reload(reply) => {
+                    let _ = reply.send(reload(cx));
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 fn start(cx: &mut App) {
+    // GPUI quits on Linux when the last window closes by default; Bark closes
+    // every bar when the edge changes or all outputs go away, and must live on.
+    cx.set_quit_mode(QuitMode::Explicit);
+
+    let config = config::load().unwrap_or_else(|error| {
+        eprintln!("config ignored, using defaults: {error:#}");
+        Config::default()
+    });
+    cx.set_global(Settings(config));
+
     let state = cx.new(NiriState::new);
     let toasts = cx.new(|cx| toasts::Toasts::new(state.clone(), cx));
     cx.set_global(Bars {
         state,
-        _toasts: toasts,
+        toasts,
         windows: HashMap::new(),
     });
+
+    listen(cx);
 
     let displays = cx.displays();
     open_bars(displays, cx);
@@ -270,7 +382,28 @@ fn instance_lock() -> io::Result<Option<File>> {
     }
 }
 
+/// `bark msg <command>`: sends one command to the running Bark.
+fn msg(args: &[String]) -> i32 {
+    let Some(command) = args.first().and_then(|arg| ipc::Command::parse(arg)) else {
+        eprintln!("{}", ipc::Command::USAGE);
+        return 2;
+    };
+
+    match ipc::send(command) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("bark: {error:#}");
+            1
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("msg") {
+        std::process::exit(msg(&args[1..]));
+    }
+
     // Bound to a name (not `_`) so the lock lives until `main` returns.
     let _lock = match instance_lock() {
         Ok(Some(lock)) => Some(lock),

@@ -57,11 +57,37 @@ impl Default for Notifications {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct Calendar {
+    /// Where vdirsyncer keeps calendars; `~/` is expanded. Defaults to
+    /// `$XDG_DATA_HOME/calendars`.
+    pub path: Option<String>,
+    /// Calendars (directory names) to leave out.
+    pub hide: Vec<String>,
+}
+
+impl Calendar {
+    pub fn dir(&self) -> PathBuf {
+        let home = env::var_os("HOME").map_or_default(PathBuf::from);
+        match &self.path {
+            Some(path) => match path.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => PathBuf::from(path),
+            },
+            None => env::var_os("XDG_DATA_HOME")
+                .map_or_else(|| home.join(".local/share"), PathBuf::from)
+                .join("calendars"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub bar: Bar,
     pub keyboard: Keyboard,
     pub media: Media,
     pub notifications: Notifications,
+    pub calendar: Calendar,
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -117,6 +143,10 @@ mod tests {
 
             [notifications]
             timeout = 8
+
+            [calendar]
+            path = "/srv/calendars"
+            hide = ["routines"]
             "#,
         )?;
 
@@ -131,6 +161,8 @@ mod tests {
         );
         assert_eq!(config.media.ignore, vec!["firefox", "chromium"]);
         assert_eq!(config.notifications.timeout, 8);
+        assert_eq!(config.calendar.dir(), PathBuf::from("/srv/calendars"));
+        assert_eq!(config.calendar.hide, vec!["routines"]);
         Ok(())
     }
 

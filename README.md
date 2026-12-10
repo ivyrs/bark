@@ -59,4 +59,8 @@ ignore = ["firefox"]
 
 [notifications]
 timeout = 5                  # seconds
+
+[calendar]
+path = "~/.local/share/calendars"   # vdirsyncer storage (the default)
+hide = ["routines"]                 # calendars to leave out
 ```

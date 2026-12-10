@@ -20,6 +20,7 @@ mod bluetooth;
 mod bluez;
 mod brightness;
 mod caffeine;
+mod calendar;
 mod clock;
 mod compositors;
 mod config;

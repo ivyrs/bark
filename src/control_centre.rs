@@ -6,10 +6,11 @@ use crate::mpris::{self, Control, Playing};
 use crate::niri_state::{self, NiriState};
 use crate::session::{self, Arm, SessionAction};
 use crate::theme::{
-    ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, MONO_FONT, MUTED, PANEL, SANS_FONT, STRONG, TEXT,
+    ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, MONO_FONT, MUTED, PANEL, SANS_FONT, STRONG, SUPPORT,
+    TEXT,
 };
 use crate::toasts::Toasts;
-use crate::{Services, Settings, bluez, caffeine, clock, dither, media, nm, pulse};
+use crate::{Services, Settings, bluez, caffeine, calendar, clock, dither, media, nm, pulse};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -18,7 +19,10 @@ use gpui::{
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
+use jiff::ToSpan;
+use jiff::tz::TimeZone;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -175,6 +179,10 @@ struct Panel {
     brightness_preview: Option<f32>,
     /// The art URL last asked for, and its grid once loaded.
     art: Option<(String, Option<Vec<f32>>)>,
+    /// `None` until the calendars have been read.
+    events: Option<Vec<calendar::Event>>,
+    /// Months away from the current one.
+    month_offset: i32,
 }
 
 impl Panel {
@@ -211,8 +219,11 @@ impl Panel {
             volume_preview: None,
             brightness_preview: None,
             art: None,
+            events: None,
+            month_offset: 0,
         };
         Self::refresh_caffeine(cx);
+        Self::load_calendars(cx);
         panel
     }
 
@@ -230,6 +241,160 @@ impl Panel {
             });
         })
         .detach();
+    }
+
+    /// Reads the calendars fresh each time the panel opens.
+    fn load_calendars(cx: &mut Context<Self>) {
+        let settings = &cx.global::<Settings>().0.calendar;
+        let (dir, hide) = (settings.dir(), settings.hide.clone());
+
+        cx.spawn(async move |this, cx| {
+            let events = cx
+                .background_spawn(async move { calendar::load(&dir, &hide, &TimeZone::system()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.events = Some(events);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn calendar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let now = jiff::Zoned::now();
+        let today = now.date();
+        let local = TimeZone::system();
+        let shown = today
+            .first_of_month()
+            .checked_add(self.month_offset.months())
+            .unwrap_or(today);
+        let weeks = calendar::month_weeks(shown);
+        let events = self.events.as_deref().unwrap_or_default();
+
+        let marked: HashSet<_> = match (weeks.first(), weeks.last()) {
+            (Some(first), Some(last)) => events
+                .iter()
+                .flat_map(|event| calendar::occurrences(event, first.days[0], last.days[6], &local))
+                .map(|o| o.date)
+                .collect(),
+            _ => HashSet::new(),
+        };
+
+        let step = |label: &'static str, delta: i32, cx: &mut Context<Self>| {
+            div()
+                .px(px(6.))
+                .text_color(rgb(MUTED))
+                .hover(|style| style.text_color(rgb(ACCENT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.month_offset += delta;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
+        let header = div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .mb(px(8.))
+            .child(step("‹", -1, cx))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(EMPHASIS))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.month_offset = 0;
+                            cx.notify();
+                        }),
+                    )
+                    .child(shown.strftime("%B %Y").to_string().to_uppercase()),
+            )
+            .child(step("›", 1, cx));
+
+        let grid = month_grid(&weeks, shown, today, &marked);
+
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(grid)
+            .child(self.upcoming(events, &now, &local))
+            .into_any_element()
+    }
+
+    fn upcoming(
+        &self,
+        events: &[calendar::Event],
+        now: &jiff::Zoned,
+        local: &TimeZone,
+    ) -> AnyElement {
+        let list = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .mt(px(12.))
+                .text_size(px(12.))
+        };
+        let quiet = |text: &'static str| list().child(div().text_color(rgb(MUTED)).child(text));
+
+        if self.events.is_none() {
+            return quiet("READING CALENDARS…").into_any_element();
+        }
+        let upcoming = calendar::upcoming(events, now.datetime(), 7, 6, local);
+        if upcoming.is_empty() {
+            return quiet("NOTHING IN THE NEXT 7 DAYS").into_any_element();
+        }
+
+        let mut list = list();
+        let mut day = None;
+        for occurrence in upcoming {
+            if day != Some(occurrence.date) {
+                day = Some(occurrence.date);
+                list = list.child(
+                    div()
+                        .mt(px(4.))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(calendar::day_label(occurrence.date, now.date())),
+                );
+            }
+            let time = occurrence
+                .time
+                .map_or_else(|| "·".to_owned(), |t| t.strftime("%H:%M").to_string());
+            list = list.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .child(div().w(px(44.)).text_color(rgb(ACCENT)).child(time))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(SANS_FONT)
+                            .text_size(px(13.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(occurrence.summary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(STRONG))
+                            .child(occurrence.calendar.to_uppercase()),
+                    ),
+            );
+        }
+        list.into_any_element()
     }
 
     fn drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -574,6 +739,7 @@ impl Panel {
             |label: &'static str, colour: u32, action: SessionAction, cx: &mut Context<Self>| {
                 div()
                     .flex_1()
+                    .px(px(6.))
                     .py(px(10.))
                     .flex()
                     .justify_center()
@@ -606,7 +772,7 @@ impl Panel {
                     .border_color(rgb(BORDER)),
             )
             .child(
-                button("LOCK + SUSPEND", TEXT, SessionAction::LockAndSuspend, cx)
+                button("SUSPEND", TEXT, SessionAction::LockAndSuspend, cx)
                     .border_r_1()
                     .border_color(rgb(BORDER)),
             )
@@ -618,6 +784,72 @@ impl Panel {
             .child(shutdown)
             .into_any_element()
     }
+}
+
+/// The month grid: ISO week numbers down the side, today filled, days with
+/// events underlined.
+fn month_grid(
+    weeks: &[calendar::Week],
+    shown: jiff::civil::Date,
+    today: jiff::civil::Date,
+    marked: &HashSet<jiff::civil::Date>,
+) -> AnyElement {
+    let cell = || div().flex_1().flex().justify_center().py(px(3.));
+    let week_cell = || {
+        div()
+            .w(px(32.))
+            .py(px(3.))
+            .text_size(px(10.))
+            .text_color(rgb(STRONG))
+    };
+
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .text_size(px(12.))
+        .child(
+            div().flex().child(week_cell()).children(
+                ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+                    .map(|day| cell().text_size(px(10.)).text_color(rgb(STRONG)).child(day)),
+            ),
+        );
+    for week in weeks {
+        let days = week.days.map(|day| {
+            let number = div().px(px(3.)).child(day.day().to_string());
+            let number = if marked.contains(&day) {
+                number.border_b_2().border_color(rgb(SUPPORT))
+            } else {
+                number
+            };
+            let base = cell().child(number);
+            if day == today {
+                base.bg(rgb(ACCENT)).text_color(rgb(CANVAS))
+            } else if day.month() == shown.month() {
+                base.text_color(rgb(TEXT))
+            } else {
+                base.text_color(rgb(BORDER))
+            }
+        });
+        grid = grid.child(
+            div()
+                .flex()
+                .items_center()
+                .child(week_cell().child(format!("W{}", week.number)))
+                .children(days),
+        );
+    }
+
+    grid.into_any_element()
+}
+
+/// A padded panel section with a rule under it.
+fn section() -> gpui::Div {
+    div()
+        .px(px(16.))
+        .py(px(14.))
+        .border_b_1()
+        .border_color(rgb(BORDER))
 }
 
 fn tile(
@@ -729,6 +961,7 @@ impl Render for Panel {
         let tiles = self.tiles(cx);
         let sliders = self.sliders(cx);
         let media = self.media(cx);
+        let calendar = self.calendar(cx);
         let session = self.session_row(cx);
 
         // The whole surface: a click outside the panel closes it.
@@ -790,23 +1023,9 @@ impl Render for Panel {
                             )
                             .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(date)),
                     )
-                    .child(
-                        div()
-                            .px(px(16.))
-                            .py(px(14.))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .child(tiles)
-                            .child(sliders),
-                    )
-                    .child(
-                        div()
-                            .px(px(16.))
-                            .py(px(14.))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .child(media),
-                    )
+                    .child(section().child(tiles).child(sliders))
+                    .child(section().child(media))
+                    .child(section().child(calendar))
                     .child(session)
                     .child(
                         div()

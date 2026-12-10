@@ -20,6 +20,8 @@ abstractions.
 - `src/ipc.rs`: the `rs.ivy.Bark` D-Bus interface behind `bark msg` (GPUI-free).
 - `src/control_centre.rs`: the control centre panel (overlay surface under the
   bar; toggles, sliders, media card, session actions).
+- `src/calendar.rs`: a small iCalendar reader for vdirsyncer storage (events,
+  simple repeat rules, month grid; GPUI-free).
 - `src/brightness.rs`, `src/caffeine.rs`, `src/session.rs`: GPUI-free helpers
   for the panel (logind backlight, swayidle unit, logout/suspend/power).
 - `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.

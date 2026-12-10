@@ -35,6 +35,17 @@ One transparent overlay layer surface covering the focused output's usable
 area, keyboard `Exclusive` while open. The panel is drawn at its top right;
 a click anywhere else in the surface closes it.
 
+## 6b calendar (built)
+
+Month grid (Monday first, ISO week numbers, today filled, event days
+underlined, ‹ › paging, title returns to today) and the next 7 days' events
+(at most 6; timed events that already started today are dropped). Read in
+the background each time the panel opens from `[calendar] path` (default
+`$XDG_DATA_HOME/calendars`); every directory of `.ics` files is a calendar.
+A small reader covers VEVENT DTSTART/SUMMARY/STATUS/EXDATE and RRULE
+FREQ/INTERVAL/COUNT/UNTIL (+BYDAY on weekly); other rules show once and log.
+Ivy chose to show every calendar for now (`hide` exists for later).
+
 ## Non-goals (6a)
 
 Calendar (6b), Wi-Fi network picker, Bluetooth pairing, per-app volume,

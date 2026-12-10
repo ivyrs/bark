@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ pkgs, lib, ... }:
 
 {
   languages.rust = {
@@ -17,8 +17,12 @@
     pkg-config
     gcc
 
-    gtk4
-    gtk4-layer-shell
+    # GPUI on Wayland
+    wayland
+    libxkbcommon
+    vulkan-loader
+    fontconfig
+    freetype
 
     bacon
     cargo-nextest
@@ -27,6 +31,16 @@
 
     nixfmt # for devenv formatting
   ];
+
+  # GPUI loads wayland, xkbcommon and vulkan with dlopen at runtime.
+  env.LD_LIBRARY_PATH = lib.makeLibraryPath (
+    with pkgs;
+    [
+      wayland
+      libxkbcommon
+      vulkan-loader
+    ]
+  );
 
   git-hooks.hooks = {
     clippy.enable = true;

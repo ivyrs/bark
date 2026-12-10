@@ -2,8 +2,13 @@
   description = "bark";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # gpui needs a newer rustc than nixpkgs ships yet; devenv uses this too.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
-  outputs = { nixpkgs, ... }:
+  outputs = { nixpkgs, rust-overlay, ... }:
     let
       lib = nixpkgs.lib;
       systems = builtins.filter
@@ -15,10 +20,18 @@
       packages = forAllSystems (
         system:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ rust-overlay.overlays.default ];
+          };
+          rust = pkgs.rust-bin.stable.latest.minimal;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rust;
+            rustc = rust;
+          };
         in
         {
-          default = pkgs.rustPlatform.buildRustPackage {
+          default = rustPlatform.buildRustPackage {
             pname = "bark";
             version = "0.1.0";
 
@@ -26,7 +39,28 @@
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = with pkgs; [ pkg-config ];
-            buildInputs = with pkgs; [ gtk4 gtk4-layer-shell ];
+            buildInputs = with pkgs; [
+              wayland
+              libxkbcommon
+              vulkan-loader
+              fontconfig
+              freetype
+            ];
+
+            # GPUI loads wayland, xkbcommon and vulkan with dlopen at runtime,
+            # so they have to be on the binary's runpath.
+            postFixup = ''
+              patchelf --add-rpath ${
+                lib.makeLibraryPath (
+                  with pkgs;
+                  [
+                    wayland
+                    libxkbcommon
+                    vulkan-loader
+                  ]
+                )
+              } $out/bin/bark
+            '';
           };
         }
       );

@@ -1,55 +1,129 @@
-use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow, CenterBox};
-use gtk4_layer_shell::{Edge, Layer, LayerShell};
+use gpui::{
+    App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Size, Styled,
+    Window, WindowBounds, WindowKind, WindowOptions, div,
+    layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+    point, px, rgb,
+};
+use gpui_platform::application;
+use std::env;
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::PathBuf;
 
 mod battery;
 mod clock;
 mod compositors;
+mod dither;
+mod theme;
+mod upower;
 mod workspaces;
 
-fn build_ui(app: &Application) {
-    if let Some(window) = app.windows().first() {
-        window.present();
-        return;
+use theme::BAR_HEIGHT;
+
+struct Bar {
+    clock: Entity<clock::Clock>,
+    workspaces: Entity<workspaces::Workspaces>,
+    battery: Entity<battery::Battery>,
+}
+
+impl Bar {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            clock: cx.new(clock::Clock::new),
+            workspaces: cx.new(workspaces::Workspaces::new),
+            battery: cx.new(battery::Battery::new),
+        }
     }
+}
 
-    let layout = CenterBox::new();
+impl Render for Bar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // Equivalent of GTK's CenterBox: the two flex_1 sides share the leftover
+        // space equally, so the middle child stays centred on the screen.
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .px(px(16.))
+            .bg(rgb(theme::CANVAS))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .font_family(theme::MONO_FONT)
+            .text_size(px(13.))
+            .text_color(rgb(theme::TEXT))
+            .child(div().flex_1().child(self.clock.clone()))
+            .child(self.workspaces.clone())
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .child(self.battery.clone()),
+            )
+    }
+}
 
-    let time_label = clock::build();
-    let workspaces = workspaces::build();
-    let sys_info = battery::build();
+fn open_bar(cx: &mut App) {
+    let options = WindowOptions {
+        titlebar: None,
+        // A width of 0 lets the compositor stretch the surface between the
+        // left and right anchors.
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: Size::new(px(0.), px(BAR_HEIGHT)),
+        })),
+        app_id: Some("rs.ivy.bark".to_owned()),
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: "bark".to_owned(),
+            layer: Layer::Top,
+            anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            exclusive_zone: Some(px(BAR_HEIGHT)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
 
-    layout.set_start_widget(Some(&time_label));
-    layout.set_center_widget(Some(&workspaces));
-    layout.set_end_widget(Some(&sys_info));
+    let window = cx.open_window(options, |_, cx| cx.new(Bar::new));
 
-    let margin: i32 = 16;
+    // Without a window there is nothing to show, so say why and exit rather
+    // than idle invisibly (e.g. a compositor without wlr-layer-shell).
+    cx.spawn(async move |cx| {
+        if let Err(error) = window.await {
+            eprintln!("couldn't open the bar: {error:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
 
-    layout.set_margin_start(margin);
-    layout.set_margin_end(margin);
+/// GTK used to keep Bark to one process through its application ID. GPUI has
+/// no equivalent, so hold an exclusive file lock for the life of the process.
+/// Returns `Ok(None)` when another Bark already holds the lock.
+fn instance_lock() -> io::Result<Option<File>> {
+    let dir = env::var_os("XDG_RUNTIME_DIR").map_or_else(env::temp_dir, PathBuf::from);
+    let file = File::create(dir.join("bark.lock"))?;
 
-    let window = ApplicationWindow::builder()
-        .application(app)
-        .title("bark")
-        .default_height(32)
-        .child(&layout)
-        .build();
-
-    window.init_layer_shell();
-    window.set_layer(Layer::Top);
-
-    window.set_anchor(Edge::Left, true);
-    window.set_anchor(Edge::Top, true);
-    window.set_anchor(Edge::Right, true);
-    window.auto_exclusive_zone_enable();
-
-    window.present();
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn main() {
-    let app = Application::builder().application_id("rs.ivy.bark").build();
+    // Bound to a name (not `_`) so the lock lives until `main` returns.
+    let _lock = match instance_lock() {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("bark is already running");
+            return;
+        }
+        Err(error) => {
+            eprintln!("couldn't check for a running bark ({error}); starting anyway");
+            None
+        }
+    };
 
-    app.connect_activate(build_ui);
-
-    app.run();
+    application().run(open_bar);
 }

@@ -9,7 +9,7 @@ currently implemented:
 ## requirements
 
 - niri
-- gtk4 & gtk4-layer-shell
+- a wayland compositor with wlr-layer-shell (niri has it) and a vulkan driver
 - rust and cargo (when building from source)
 
 ## install

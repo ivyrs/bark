@@ -2,11 +2,13 @@
 name = "bark-shell"
 version = "0.1.0"
 edition = "2024"
+# gpui 0.3.0 uses library features stabilised in 1.100.
+rust-version = "1.100"
 license = "GPL-3.0-only"
-description = "A work-in-progress GTK4 desktop shell for niri"
+description = "A work-in-progress GPUI desktop shell for niri"
 readme = "README.md"
 repository = "https://github.com/ivyrs/bark"
-keywords = ["wayland", "niri", "gtk"]
+keywords = ["wayland", "niri", "gpui"]
 categories = ["gui"]
 
 exclude = [
@@ -20,9 +22,12 @@ path = "src/main.rs"
 
 [dependencies]
 color-eyre = "0.6.5"
-gtk = { version = "0.11.4", package = "gtk4" }
-gtk4-layer-shell = "0.8.1"
+futures = "0.3"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland"] }
+jiff = "0.2"
 niri-ipc = "26.4.0"
+zbus = { version = "6.6", default-features = false, features = ["default-rt", "proxy"] }
 
 [lints.rust]
 unsafe_code = "forbid"

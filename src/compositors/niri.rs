@@ -1,12 +1,12 @@
 use color_eyre::eyre::{Result, eyre};
+use futures::channel::mpsc::UnboundedSender;
 use niri_ipc::{
     Request, Response, Workspace,
     socket::Socket,
     state::{EventStreamStatePart, WorkspacesState},
 };
-use std::sync::mpsc::Sender;
 
-pub fn watch_workspaces(sender: &Sender<Vec<Workspace>>) -> Result<()> {
+pub fn watch_workspaces(sender: &UnboundedSender<Vec<Workspace>>) -> Result<()> {
     let mut socket = Socket::connect()?;
 
     let reply = socket.send(Request::EventStream)?;
@@ -29,7 +29,7 @@ pub fn watch_workspaces(sender: &Sender<Vec<Workspace>>) -> Result<()> {
             workspaces.sort_by_key(|ws| ws.idx);
 
             sender
-                .send(workspaces)
+                .unbounded_send(workspaces)
                 .map_err(|_| eyre!("workspace receiver disconnected"))?;
         }
     }

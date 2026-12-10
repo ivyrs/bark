@@ -2,7 +2,7 @@
 
 ## Project
 
-Bark is a small Rust and GTK4 desktop shell for the niri Wayland compositor.
+Bark is a small Rust and GPUI desktop shell for the niri Wayland compositor.
 The intended scope is a minimal bar, launcher, wallpaper-derived themes, niri
 support, and possible future Mango and Keymapp/ZSA integration.
 
@@ -12,25 +12,34 @@ abstractions.
 
 ## Current structure
 
-- `src/main.rs`: GTK application, layer-shell window, and top-level layout.
-- `src/clock.rs`: clock widget and GLib timer.
+- `src/main.rs`: GPUI application, layer-shell window, top-level `Bar` view,
+  and the single-instance lock.
+- `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.
+- `src/dither.rs`: ordered (Bayer) dithering and the dithered meter element.
+- `src/clock.rs`: clock view and its timer task.
+- `src/battery.rs`: battery view.
+- `src/upower.rs`: UPower D-Bus client for the battery (GPUI-free, like the
+  compositor modules).
 - `src/workspaces.rs`: workspace presentation.
 - `src/compositors/niri.rs`: niri IPC and workspace data.
 
-Keep compositor modules free of GTK concerns. UI modules may consume
+Keep compositor modules free of GPUI concerns. UI modules may consume
 compositor data. Do not introduce a shared compositor trait until a second
 backend actually exists.
 
-## Rust and GTK guidelines
+## Rust and GPUI guidelines
 
 - Use Rust 2024 and preserve `unsafe_code = "forbid"`.
 - Treat Clippy's pedantic lints as review prompts, not absolute design rules.
 - Prefer explicit runtime fallbacks over crashing the whole bar with
   `unwrap()` or `expect()`.
-- Keep GTK work on the main thread. Never block the GTK main loop with niri's
-  event stream; use a background thread and hand data back safely.
-- GTK object clones are reference-counted handles, not duplicate widgets.
-- Prefer GLib facilities already available through GTK before adding a crate.
+- Keep UI state in GPUI entities and update it on the foreground executor.
+  Never block it with niri's event stream; read that on its own thread and
+  hand data back through a channel awaited in `cx.spawn`.
+- `Entity<T>` clones are reference-counted handles, not duplicate views.
+  Call `cx.notify()` after changing state a view renders.
+- Prefer facilities GPUI already provides (executors, timers) and crates
+  already in its dependency tree before adding new ones.
 - Add dependencies only when they materially simplify a real requirement.
 
 ## Development workflow
@@ -45,14 +54,14 @@ cargo clippy
 
 Run `cargo test` when tests exist or when a change affects testable logic.
 
-GTK identifies Bark by `rs.ivy.bark`. A second invocation activates the
-existing process, so stop the running process before testing a newly compiled
-binary. Keep the early guard in `build_ui()` that reuses an existing window.
+Bark holds an exclusive lock on `$XDG_RUNTIME_DIR/bark.lock`; a second
+invocation exits immediately, so stop the running process before testing a
+newly compiled binary. Keep that guard in `main()`.
 
 ## Working style
 
 - Make small, reviewable edits; do not rewrite whole files unnecessarily.
-- Explain compiler errors and Rust/GTK concepts before applying a fix.
+- Explain compiler errors and Rust/GPUI concepts before applying a fix.
 - Prefer hints and incremental steps when mentoring the project owner.
 - Avoid unrelated cleanup and speculative features.
 - Preserve module boundaries unless a concrete responsibility requires a new

@@ -15,13 +15,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 mod battery;
+mod bluetooth;
+mod bluez;
 mod clock;
 mod compositors;
 mod dither;
 mod keyboard;
 mod media;
 mod mpris;
+mod network;
 mod niri_state;
+mod nm;
 mod outputs;
 mod pulse;
 mod theme;
@@ -38,6 +42,8 @@ struct Bar {
     media: Entity<media::Media>,
     workspaces: Entity<workspaces::Workspaces>,
     title: Entity<window_title::WindowTitle>,
+    network: Entity<network::Network>,
+    bluetooth: Entity<bluetooth::Bluetooth>,
     volume: Entity<volume::Volume>,
     battery: Entity<battery::Battery>,
     keyboard: Entity<keyboard::KeyboardLayout>,
@@ -50,6 +56,8 @@ impl Bar {
             media: cx.new(media::Media::new),
             workspaces: cx.new(|cx| workspaces::Workspaces::new(state.clone(), output.clone(), cx)),
             title: cx.new(|cx| window_title::WindowTitle::new(state.clone(), output, cx)),
+            network: cx.new(network::Network::new),
+            bluetooth: cx.new(bluetooth::Bluetooth::new),
             volume: cx.new(volume::Volume::new),
             battery: cx.new(battery::Battery::new),
             keyboard: cx.new(|cx| keyboard::KeyboardLayout::new(state, cx)),
@@ -96,6 +104,8 @@ impl Render for Bar {
                     .justify_end()
                     .items_center()
                     .gap(px(16.))
+                    .child(self.network.clone())
+                    .child(self.bluetooth.clone())
                     .child(self.volume.clone())
                     .child(self.battery.clone())
                     .child(self.keyboard.clone()),

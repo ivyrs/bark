@@ -24,6 +24,10 @@ abstractions.
   protocol (GPUI-free service) and its view.
 - `src/mpris.rs` / `src/media.rs`: now playing from MPRIS players (GPUI-free
   service) and its view.
+- `src/nm.rs` / `src/network.rs`: NetworkManager primary connection and VPN
+  state (GPUI-free service) and its view.
+- `src/bluez.rs` / `src/bluetooth.rs`: connected BlueZ devices (GPUI-free
+  service) and its view.
 - `src/niri_state.rs`: niri state shared by every bar; owns the single niri
   event stream.
 - `src/workspaces.rs`: each bar's per-output workspace view.

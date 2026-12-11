@@ -5,6 +5,7 @@ use crate::brightness::{self, Backlight};
 use crate::icon::{self, Icon};
 use crate::mpris::{self, Control, Playing};
 use crate::niri_state::{self, NiriState};
+use crate::plugins;
 use crate::session::{self, Arm, SessionAction};
 use crate::theme::{
     ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, HAIRLINE, MONO_FONT, MUTED, PANEL, RAISED, SANS_FONT,
@@ -468,18 +469,33 @@ impl Panel {
                             };
                             let status =
                                 self.status(&device.path, device.connected, switching, "Connected");
-                            list_row(
-                                device.name.clone(),
-                                None,
-                                status,
-                                device.connected,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if this.pending.as_ref() != Some(&device.path) {
-                                        this.switch_device(device.clone(), cx);
-                                    }
-                                }),
-                            )
+                            // Plugin content sits under the row, inside its edge and
+                            // padding, so it reads as part of that device.
+                            let extras = plugins::bluetooth_device(&device, cx);
+                            let edge = if device.connected { ACCENT } else { CANVAS };
+                            let extras = (!extras.is_empty()).then(|| {
+                                div()
+                                    .px(px(12.))
+                                    .pb(px(6.))
+                                    .border_l_2()
+                                    .border_color(rgb(edge))
+                                    .children(extras)
+                            });
+                            div()
+                                .child(list_row(
+                                    device.name.clone(),
+                                    None,
+                                    status,
+                                    device.connected,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.pending.as_ref() != Some(&device.path) {
+                                            this.switch_device(device.clone(), cx);
+                                        }
+                                    }),
+                                ))
+                                .children(extras)
+                                .into_any_element()
                         })
                         .collect(),
                 }

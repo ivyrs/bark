@@ -2,7 +2,7 @@
 
 use color_eyre::eyre::{Result, WrapErr};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::{env, fs, io};
 
@@ -80,7 +80,7 @@ impl Calendar {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub bar: Bar,
@@ -88,6 +88,8 @@ pub struct Config {
     pub media: Media,
     pub notifications: Notifications,
     pub calendar: Calendar,
+    /// `[plugins.<name>]` tables, read by `plugins::parse`.
+    pub plugins: BTreeMap<String, toml::Table>,
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -124,6 +126,7 @@ mod tests {
         assert_eq!(config.bar.edge, Edge::Top);
         assert_eq!(config.media.ignore, vec!["firefox".to_owned()]);
         assert_eq!(config.notifications.timeout, 5);
+        assert!(config.plugins.is_empty());
         Ok(())
     }
 

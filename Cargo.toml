@@ -35,6 +35,10 @@ url = "2"
 uuid = { version = "1", features = ["v5"] }
 zbus = { version = "6.6", default-features = false, features = ["default-rt", "proxy"] }
 
+[features]
+# Compile-time plugins, one feature per folder in src/plugins/.
+example = []
+
 [lints.rust]
 unsafe_code = "forbid"
 

@@ -15,14 +15,10 @@
         (system: (lib.systems.elaborate system).isLinux)
         lib.systems.flakeExposed;
       forAllSystems = lib.genAttrs systems;
-    in
-    {
-      homeManagerModules.default = import ./nix/home-manager.nix {
-        packageFor = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      };
 
-      packages = forAllSystems (
-        system:
+      # Bark built with the given cargo features (plugins).
+      barkFor =
+        system: features:
         let
           pkgs = import nixpkgs {
             inherit system;
@@ -34,43 +30,51 @@
             rustc = rust;
           };
         in
-        {
-          default = rustPlatform.buildRustPackage {
-            pname = "bark";
-            meta.mainProgram = "bark";
-            version = "0.1.0";
+        rustPlatform.buildRustPackage {
+          pname = "bark";
+          meta.mainProgram = "bark";
+          version = "0.1.0";
 
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
+          buildFeatures = features;
 
-            nativeBuildInputs = with pkgs; [ pkg-config ];
-            # The clock and calendar tests read named time zones.
-            nativeCheckInputs = [ pkgs.tzdata ];
-            preCheck = "export TZDIR=${pkgs.tzdata}/share/zoneinfo";
-            buildInputs = with pkgs; [
-              wayland
-              libxkbcommon
-              vulkan-loader
-              fontconfig
-              freetype
-            ];
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
 
-            # GPUI loads wayland, xkbcommon and vulkan with dlopen at runtime,
-            # so they have to be on the binary's runpath.
-            postFixup = ''
-              patchelf --add-rpath ${
-                lib.makeLibraryPath (
-                  with pkgs;
-                  [
-                    wayland
-                    libxkbcommon
-                    vulkan-loader
-                  ]
-                )
-              } $out/bin/bark
-            '';
-          };
-        }
-      );
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          # The clock and calendar tests read named time zones.
+          nativeCheckInputs = [ pkgs.tzdata ];
+          preCheck = "export TZDIR=${pkgs.tzdata}/share/zoneinfo";
+          buildInputs = with pkgs; [
+            wayland
+            libxkbcommon
+            vulkan-loader
+            fontconfig
+            freetype
+          ];
+
+          # GPUI loads wayland, xkbcommon and vulkan with dlopen at runtime,
+          # so they have to be on the binary's runpath.
+          postFixup = ''
+            patchelf --add-rpath ${
+              lib.makeLibraryPath (
+                with pkgs;
+                [
+                  wayland
+                  libxkbcommon
+                  vulkan-loader
+                ]
+              )
+            } $out/bin/bark
+          '';
+        };
+    in
+    {
+      homeManagerModules.default = import ./nix/home-manager.nix {
+        packageFor = pkgs: features: barkFor pkgs.stdenv.hostPlatform.system features;
+      };
+
+      packages = forAllSystems (system: {
+        default = barkFor system [ ];
+      });
     };
 }

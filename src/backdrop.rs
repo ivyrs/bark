@@ -34,6 +34,14 @@ impl WallpaperState {
         cx.notify();
     }
 
+    /// `next` on request: the interval starts over, so the new wallpaper
+    /// lasts a full interval instead of being replaced seconds later.
+    fn skip(&mut self, cx: &mut Context<Self>) {
+        let interval = cx.global::<crate::Settings>().0.wallpaper.interval;
+        self.set_timer(interval, cx);
+        self.next(cx);
+    }
+
     /// Takes new settings: restarts the timer and shows a new wallpaper, so
     /// the backdrops render with the new settings.
     pub fn apply(&mut self, config: &Wallpaper, cx: &mut Context<Self>) {
@@ -62,7 +70,7 @@ impl WallpaperState {
 /// Every open backdrop, keyed by the display it covers. `None` marks one
 /// whose window is still opening.
 pub struct Backdrops {
-    pub state: Entity<WallpaperState>,
+    state: Entity<WallpaperState>,
     windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
 }
 
@@ -180,7 +188,7 @@ pub fn close_all(cx: &mut App) {
 /// Moves every backdrop on to a new wallpaper.
 pub fn next(cx: &mut App) {
     let state = cx.global::<Backdrops>().state.clone();
-    state.update(cx, WallpaperState::next);
+    state.update(cx, WallpaperState::skip);
 }
 
 /// Applies changed settings: restarts the timer and re-renders every backdrop.
@@ -189,8 +197,9 @@ pub fn apply(config: &Wallpaper, cx: &mut App) {
     state.update(cx, |state, cx| state.apply(config, cx));
 }
 
-/// What an image was rendered for: physical width, height and generation.
-type Key = (u32, u32, u64);
+/// What an image was rendered for: physical width, height, physical cell
+/// size and generation.
+type Key = (u32, u32, u32, u64);
 
 struct Backdrop {
     output: Option<String>,
@@ -235,7 +244,7 @@ impl Backdrop {
     ) {
         let settings = cx.global::<crate::Settings>().0.wallpaper.clone();
         let output = self.output.clone();
-        let (width, height, generation) = key;
+        let (width, height, _, generation) = key;
         let task = cx.background_spawn({
             let settings = settings.clone();
             async move {
@@ -277,7 +286,7 @@ impl Backdrop {
     ) {
         let same_size = self
             .rendered
-            .is_some_and(|(width, height, _)| (width, height) == (key.0, key.1));
+            .is_some_and(|(width, height, ..)| (width, height) == (key.0, key.1));
         let old = self
             .grid
             .clone()
@@ -289,7 +298,7 @@ impl Backdrop {
         self.transition = None;
 
         match old {
-            Some(old) => self.dissolve(&old, grid, image, settings, scale, key, window, cx),
+            Some(old) => self.dissolve(old, grid, image, settings, scale, key, window, cx),
             None => self.set_frame(grid, image, window, cx),
         }
     }
@@ -317,7 +326,7 @@ impl Backdrop {
     #[allow(clippy::too_many_arguments)]
     fn dissolve(
         &mut self,
-        old: &Grid,
+        old: Grid,
         new: Grid,
         image: Arc<RenderImage>,
         settings: &Wallpaper,
@@ -326,15 +335,23 @@ impl Backdrop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let mut frames = wallpaper::transition(old, &new, TRANSITION_STEPS);
-        // The last frame is `new`, which is already rendered.
-        frames.pop();
-
         let colours = wallpaper::palette(settings.palette);
         let cell = cell_px(settings.cell, scale);
-        let (width, height, _) = key;
+        let (width, height, ..) = key;
 
         self.transition = Some(cx.spawn_in(window, async move |this, cx| {
+            let frames = cx
+                .background_executor()
+                .spawn({
+                    let new = new.clone();
+                    async move {
+                        let mut frames = wallpaper::transition(&old, &new, TRANSITION_STEPS);
+                        // The last frame is `new`, which is already rendered.
+                        frames.pop();
+                        frames
+                    }
+                })
+                .await;
             for frame in frames {
                 cx.background_executor().timer(TRANSITION_FRAME).await;
                 let (frame, image) = cx
@@ -366,8 +383,8 @@ impl Render for Backdrop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = window.scale_factor();
         let (width, height) = physical_size(window.viewport_size(), scale);
-        let key = (width, height, self.state.read(cx).generation);
         let cell = cell_px(cx.global::<crate::Settings>().0.wallpaper.cell, scale);
+        let key = (width, height, cell, self.state.read(cx).generation);
 
         if self.rendered == Some(key) {
             // Back to what is on screen (or heading there), e.g. after a
@@ -415,7 +432,8 @@ fn photo_field(
         .and_then(|index| photos.get(index))
         .ok_or_else(|| format!("no pictures in {}", directory.display()))?;
 
-    let picture = image::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let picture =
+        wallpaper::load_picture(path).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(wallpaper::photo(&picture, cols, rows))
 }
 

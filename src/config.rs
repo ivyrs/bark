@@ -163,8 +163,18 @@ pub struct Config {
     pub plugins: BTreeMap<String, toml::Table>,
 }
 
+/// The longest wallpaper interval: a year. Anything longer would overflow
+/// the timer's clock arithmetic.
+const MAX_INTERVAL: u64 = 365 * 24 * 60 * 60;
+
+/// Largest wallpaper cell, in logical pixels.
+const MAX_CELL: u32 = 256;
+
 pub fn parse(text: &str) -> Result<Config> {
-    Ok(toml::from_str(text)?)
+    let mut config: Config = toml::from_str(text)?;
+    config.wallpaper.interval = config.wallpaper.interval.min(MAX_INTERVAL);
+    config.wallpaper.cell = config.wallpaper.cell.clamp(1, MAX_CELL);
+    Ok(config)
 }
 
 pub fn path() -> PathBuf {
@@ -231,6 +241,21 @@ mod tests {
         assert_eq!(wallpaper.palette, Palette::Ramp);
         let home = env::var_os("HOME").map_or_default(PathBuf::from);
         assert_eq!(wallpaper.directory(), Some(home.join("walls")));
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_interval_is_at_most_a_year() -> Result<()> {
+        let config = parse("[wallpaper]\ninterval = 99999999999\n")?;
+        assert_eq!(config.wallpaper.interval, 31_536_000);
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_cell_is_clamped() -> Result<()> {
+        assert_eq!(parse("[wallpaper]\ncell = 0\n")?.wallpaper.cell, 1);
+        assert_eq!(parse("[wallpaper]\ncell = 999\n")?.wallpaper.cell, 256);
+        assert_eq!(parse("[wallpaper]\ncell = 8\n")?.wallpaper.cell, 8);
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use crate::config::Palette;
 use crate::dither;
 use crate::theme::{ACCENT, CANVAS, DITHER_RAMP};
 use image::imageops::FilterType;
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageDecoder, RgbaImage};
 use std::path::{Path, PathBuf};
 
 /// Dithered cells as palette indices, row-major.
@@ -259,6 +259,18 @@ pub fn seed_for(generation: u64, output: &str) -> u64 {
         .fold(mix(generation), |state, byte| mix(state ^ u64::from(byte)))
 }
 
+/// Decodes the picture at `path`, turned upright by its EXIF orientation
+/// (phones store portrait photos sideways and say so there).
+pub fn load_picture(path: &Path) -> Result<DynamicImage, image::ImageError> {
+    let mut decoder = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut picture = DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
 /// Pictures (`png`, `jpg`, `jpeg`) directly inside `dir`, sorted by path.
 /// Any IO error gives an empty list.
 pub fn photos_in(dir: &Path) -> Vec<PathBuf> {
@@ -427,6 +439,52 @@ mod tests {
         fs::create_dir(dir.join("d.png"))?;
 
         assert_eq!(photos_in(&dir), vec![dir.join("a.png"), dir.join("b.JPG")]);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn load_picture_reads_a_plain_png() -> TestResult {
+        let dir = scratch("load-png")?;
+        let path = dir.join("a.png");
+        RgbaImage::new(4, 2).save(&path)?;
+
+        let picture = load_picture(&path)?;
+        assert_eq!((picture.width(), picture.height()), (4, 2));
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn load_picture_applies_exif_orientation() -> TestResult {
+        let dir = scratch("load-exif")?;
+        let path = dir.join("a.jpg");
+
+        // A 4x2 JPEG, then an EXIF block saying "rotate 90 degrees" (6)
+        // spliced in right after the start-of-image marker.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+            &[128; 4 * 2 * 3],
+            4,
+            2,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let mut exif: Vec<u8> = b"Exif\0\0MM\0\x2a\0\0\0\x08".to_vec();
+        // One entry: tag 0x0112 (orientation), type SHORT, count 1, value 6.
+        exif.extend([
+            0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let length = u16::try_from(exif.len() + 2)?;
+        let mut tagged = vec![0xff, 0xd8, 0xff, 0xe1];
+        tagged.extend(length.to_be_bytes());
+        tagged.extend(exif);
+        tagged.extend(&jpeg[2..]);
+        fs::write(&path, tagged)?;
+
+        let picture = load_picture(&path)?;
+        assert_eq!((picture.width(), picture.height()), (2, 4));
 
         fs::remove_dir_all(&dir)?;
         Ok(())

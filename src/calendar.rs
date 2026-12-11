@@ -541,14 +541,14 @@ pub fn upcoming(
     all
 }
 
-/// `TODAY`, `TOMORROW`, or `MON 14 DEC`.
+/// `Today`, `Tomorrow`, or `Mon 14 Dec`.
 pub fn day_label(date: Date, today: Date) -> String {
     if date == today {
-        "TODAY".to_owned()
+        "Today".to_owned()
     } else if today.tomorrow().is_ok_and(|tomorrow| tomorrow == date) {
-        "TOMORROW".to_owned()
+        "Tomorrow".to_owned()
     } else {
-        date.strftime("%a %-d %b").to_string().to_uppercase()
+        date.strftime("%a %-d %b").to_string()
     }
 }
 
@@ -714,8 +714,8 @@ mod tests {
     #[test]
     fn day_labels() {
         let today = date(2026, 12, 10);
-        assert_eq!(day_label(today, today), "TODAY");
-        assert_eq!(day_label(date(2026, 12, 11), today), "TOMORROW");
-        assert_eq!(day_label(date(2026, 12, 14), today), "MON 14 DEC");
+        assert_eq!(day_label(today, today), "Today");
+        assert_eq!(day_label(date(2026, 12, 11), today), "Tomorrow");
+        assert_eq!(day_label(date(2026, 12, 14), today), "Mon 14 Dec");
     }
 }

@@ -3,13 +3,18 @@
 use color_eyre::eyre::{Result, eyre};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
+use std::collections::HashMap;
 use zbus::message::Type;
 use zbus::proxy::CacheProperties;
-use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, proxy};
+use zbus::{
+    Connection, MatchRule, MessageStream, ObjectPath, OwnedObjectPath, OwnedVariant, Variant, proxy,
+};
 
 const SERVICE: &str = "org.freedesktop.NetworkManager";
 const WIFI: &str = "802-11-wireless";
 const ETHERNET: &str = "802-3-ethernet";
+/// `NM_DEVICE_TYPE_WIFI`.
+const WIFI_DEVICE: u32 = 2;
 
 #[proxy(
     interface = "org.freedesktop.NetworkManager",
@@ -28,6 +33,44 @@ trait NetworkManager {
 
     #[zbus(property)]
     fn set_wireless_enabled(&self, enabled: bool) -> zbus::Result<()>;
+
+    fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+
+    fn activate_connection(
+        &self,
+        connection: &ObjectPath<'_>,
+        device: &ObjectPath<'_>,
+        specific_object: &ObjectPath<'_>,
+    ) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.NetworkManager.Settings",
+    default_service = "org.freedesktop.NetworkManager",
+    default_path = "/org/freedesktop/NetworkManager/Settings"
+)]
+trait Settings {
+    fn list_connections(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.NetworkManager.Settings.Connection",
+    default_service = "org.freedesktop.NetworkManager"
+)]
+trait SavedConnection {
+    fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedVariant>>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.NetworkManager.Device",
+    default_service = "org.freedesktop.NetworkManager"
+)]
+trait Device {
+    #[zbus(property)]
+    fn device_type(&self) -> zbus::Result<u32>;
+
+    #[zbus(property)]
+    fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;
 }
 
 #[proxy(
@@ -46,6 +89,10 @@ trait ActiveConnection {
 
     #[zbus(property)]
     fn devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+
+    /// The saved connection this activates.
+    #[zbus(property)]
+    fn connection(&self) -> zbus::Result<OwnedObjectPath>;
 }
 
 #[proxy(
@@ -55,6 +102,10 @@ trait ActiveConnection {
 trait Wireless {
     #[zbus(property)]
     fn active_access_point(&self) -> zbus::Result<OwnedObjectPath>;
+
+    fn get_all_access_points(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+
+    fn request_scan(&self, options: HashMap<&str, Variant<'_>>) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -64,6 +115,9 @@ trait Wireless {
 trait AccessPoint {
     #[zbus(property)]
     fn strength(&self) -> zbus::Result<u8>;
+
+    #[zbus(property)]
+    fn ssid(&self) -> zbus::Result<Vec<u8>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +271,191 @@ pub async fn set_wireless(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// A saved Wi-Fi connection whose network is in range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedWifi {
+    pub name: String,
+    pub strength: u8,
+    /// The Wi-Fi device is using it.
+    pub active: bool,
+    /// The saved connection's object path, for [`activate`].
+    pub connection: String,
+}
+
+/// A saved Wi-Fi connection, in range or not.
+#[derive(Debug)]
+struct Saved {
+    path: String,
+    name: String,
+    ssid: Vec<u8>,
+}
+
+/// The saved connections an access point is broadcasting, each with its
+/// strongest signal: the active one first, then strongest.
+fn in_range(saved: Vec<Saved>, visible: &[(Vec<u8>, u8)], active: Option<&str>) -> Vec<SavedWifi> {
+    let mut networks: Vec<SavedWifi> = saved
+        .into_iter()
+        .filter_map(|saved| {
+            let strength = visible
+                .iter()
+                .filter(|(ssid, _)| *ssid == saved.ssid)
+                .map(|(_, strength)| *strength)
+                .max()?;
+            Some(SavedWifi {
+                active: active == Some(saved.path.as_str()),
+                name: saved.name,
+                strength,
+                connection: saved.path,
+            })
+        })
+        .collect();
+
+    networks.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(b.strength.cmp(&a.strength))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    networks
+}
+
+/// A Wi-Fi connection's name and SSID from its settings.
+fn saved_wifi(
+    path: String,
+    settings: &HashMap<String, HashMap<String, OwnedVariant>>,
+) -> Option<Saved> {
+    let connection = settings.get("connection")?;
+    let kind = String::try_from(connection.get("type")?.clone()).ok()?;
+    if kind != WIFI {
+        return None;
+    }
+
+    Some(Saved {
+        path,
+        name: String::try_from(connection.get("id")?.clone()).ok()?,
+        ssid: Vec::<u8>::try_from(settings.get(WIFI)?.get("ssid")?.clone()).ok()?,
+    })
+}
+
+/// The first Wi-Fi device's object path.
+async fn wifi_device(connection: &Connection) -> Result<OwnedObjectPath> {
+    let manager = NetworkManagerProxy::new(connection).await?;
+    for path in manager.get_devices().await? {
+        let device = DeviceProxy::builder(connection)
+            .path(path.clone())
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        if device.device_type().await? == WIFI_DEVICE {
+            return Ok(path);
+        }
+    }
+    Err(eyre!("no wi-fi device"))
+}
+
+async fn wireless(
+    connection: &Connection,
+    device: OwnedObjectPath,
+) -> Result<WirelessProxy<'static>> {
+    Ok(WirelessProxy::builder(connection)
+        .path(device)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?)
+}
+
+/// Saved Wi-Fi networks in range of the last scan.
+pub async fn wifi_networks() -> Result<Vec<SavedWifi>> {
+    let connection = Connection::system().await?;
+    let device = wifi_device(&connection).await?;
+
+    let mut visible = Vec::new();
+    for path in wireless(&connection, device.clone())
+        .await?
+        .get_all_access_points()
+        .await?
+    {
+        let Ok(point) = AccessPointProxy::builder(&connection)
+            .path(path)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+        else {
+            continue;
+        };
+        if let (Ok(ssid), Ok(strength)) = (point.ssid().await, point.strength().await) {
+            visible.push((ssid, strength));
+        }
+    }
+
+    let current = DeviceProxy::builder(&connection)
+        .path(device)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?
+        .active_connection()
+        .await?;
+    let current = if current.as_str() == "/" {
+        None
+    } else {
+        active(&connection, current)
+            .await?
+            .connection()
+            .await
+            .ok()
+            .map(|path| path.to_string())
+    };
+
+    let mut saved = Vec::new();
+    for path in SettingsProxy::new(&connection)
+        .await?
+        .list_connections()
+        .await?
+    {
+        let proxy = SavedConnectionProxy::builder(&connection)
+            .path(path.clone())
+            .build()
+            .await?;
+        if let Some(wifi) = proxy
+            .get_settings()
+            .await
+            .ok()
+            .and_then(|settings| saved_wifi(path.to_string(), &settings))
+        {
+            saved.push(wifi);
+        }
+    }
+
+    Ok(in_range(saved, &visible, current.as_deref()))
+}
+
+/// Asks the Wi-Fi device to scan; `NetworkManager` refuses when it scanned
+/// moments ago.
+pub async fn scan() -> Result<()> {
+    let connection = Connection::system().await?;
+    let device = wifi_device(&connection).await?;
+    wireless(&connection, device)
+        .await?
+        .request_scan(HashMap::new())
+        .await?;
+    Ok(())
+}
+
+/// Switches the Wi-Fi device to a saved connection.
+pub async fn activate(saved: &str) -> Result<()> {
+    let connection = Connection::system().await?;
+    let device = wifi_device(&connection).await?;
+    NetworkManagerProxy::new(&connection)
+        .await?
+        .activate_connection(
+            &ObjectPath::try_from(saved)?,
+            &device,
+            &ObjectPath::try_from("/")?,
+        )
+        .await?;
+    Ok(())
+}
+
 fn send(sender: &UnboundedSender<Option<Network>>, network: Option<Network>) -> Result<()> {
     sender
         .unbounded_send(network)
@@ -277,5 +516,54 @@ mod tests {
     #[test]
     fn nm_vpn_flag_is_a_vpn() {
         assert!(is_vpn("vpn", true));
+    }
+
+    fn saved(path: &str, ssid: &str) -> Saved {
+        Saved {
+            path: path.to_owned(),
+            name: ssid.to_owned(),
+            ssid: ssid.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn only_visible_networks_are_in_range() {
+        let networks = in_range(
+            vec![saved("/1", "Home"), saved("/2", "Cafe")],
+            &[(b"Home".to_vec(), 40), (b"Neighbour".to_vec(), 90)],
+            None,
+        );
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks[0].name, "Home");
+    }
+
+    #[test]
+    fn strongest_access_point_wins() {
+        let networks = in_range(
+            vec![saved("/1", "Home")],
+            &[(b"Home".to_vec(), 40), (b"Home".to_vec(), 75)],
+            None,
+        );
+        assert_eq!(networks[0].strength, 75);
+    }
+
+    #[test]
+    fn active_first_then_strongest() {
+        let networks = in_range(
+            vec![
+                saved("/1", "Weak"),
+                saved("/2", "Strong"),
+                saved("/3", "Current"),
+            ],
+            &[
+                (b"Weak".to_vec(), 20),
+                (b"Strong".to_vec(), 90),
+                (b"Current".to_vec(), 50),
+            ],
+            Some("/3"),
+        );
+        let names: Vec<&str> = networks.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Current", "Strong", "Weak"]);
+        assert!(networks[0].active);
     }
 }

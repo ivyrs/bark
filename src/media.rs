@@ -1,6 +1,6 @@
 use crate::Settings;
 use crate::mpris::{self, Playing, Status, Track};
-use crate::theme::{BORDER, MUTED, TEXT};
+use crate::theme::{HAIRLINE, MUTED, TEXT};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -87,6 +87,14 @@ impl Media {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self { state }
     }
+
+    pub fn is_visible(&self, cx: &gpui::App) -> bool {
+        choose(
+            &self.state.read(cx).playing,
+            &cx.global::<Settings>().0.media.ignore,
+        )
+        .is_some()
+    }
 }
 
 impl Render for Media {
@@ -101,8 +109,8 @@ impl Render for Media {
         div()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .child(div().text_color(rgb(BORDER)).child("/"))
+            .gap(px(8.))
+            .child(div().text_color(rgb(HAIRLINE)).child("/"))
             .child(div().text_color(rgb(MUTED)).child("♪"))
             .child(
                 div()

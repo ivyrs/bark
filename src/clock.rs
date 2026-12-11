@@ -3,10 +3,10 @@ use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px,
 use jiff::Zoned;
 use std::time::Duration;
 
-/// Splits a time into the bar's two parts: `18:22` and `THU 10 DEC`.
+/// Splits a time into the bar's two parts: `18:22` and `Thu 10 Dec`.
 pub fn format_clock(time: &Zoned) -> (String, String) {
     let clock = time.strftime("%H:%M").to_string();
-    let date = time.strftime("%a %-d %b").to_string().to_uppercase();
+    let date = time.strftime("%a %-d %b").to_string();
     (clock, date)
 }
 
@@ -37,7 +37,7 @@ impl Render for Clock {
         div()
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(div().text_color(rgb(EMPHASIS)).child(time))
             .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child(date))
     }
@@ -48,11 +48,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_time_and_uppercase_date() -> Result<(), jiff::Error> {
+    fn formats_time_and_date() -> Result<(), jiff::Error> {
         let time: Zoned = "2026-12-10T18:22:05[UTC]".parse()?;
         assert_eq!(
             format_clock(&time),
-            ("18:22".to_owned(), "THU 10 DEC".to_owned())
+            ("18:22".to_owned(), "Thu 10 Dec".to_owned())
         );
         Ok(())
     }
@@ -62,7 +62,7 @@ mod tests {
         let time: Zoned = "2026-12-03T09:05:00[UTC]".parse()?;
         assert_eq!(
             format_clock(&time),
-            ("09:05".to_owned(), "THU 3 DEC".to_owned())
+            ("09:05".to_owned(), "Thu 3 Dec".to_owned())
         );
         Ok(())
     }

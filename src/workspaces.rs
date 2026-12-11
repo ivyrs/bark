@@ -49,8 +49,8 @@ fn item(workspace: &Workspace) -> impl IntoElement {
     // Every item carries the 2px underline so they all keep the same height;
     // only focused and active ones paint it.
     div()
-        .pt(px(5.))
-        .pb(px(3.))
+        .pt(px(6.))
+        .pb(px(4.))
         .line_height(px(16.))
         .border_b_2()
         .border_color(underline)

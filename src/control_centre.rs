@@ -2,20 +2,23 @@
 //! panel under the bar (`bark msg control-centre`).
 
 use crate::brightness::{self, Backlight};
+use crate::icon::{self, Icon};
 use crate::mpris::{self, Control, Playing};
 use crate::niri_state::{self, NiriState};
 use crate::session::{self, Arm, SessionAction};
 use crate::theme::{
-    ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, MONO_FONT, MUTED, PANEL, SANS_FONT, STRONG, SUPPORT,
-    TEXT,
+    ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, HAIRLINE, MONO_FONT, MUTED, PANEL, RAISED, SANS_FONT,
+    STRONG, TEXT,
 };
 use crate::toasts::Toasts;
-use crate::{Services, Settings, bluez, caffeine, calendar, clock, dither, media, nm, pulse};
+use crate::{
+    Services, Settings, bluez, caffeine, calendar, clock, dither, media, nm, pulse, volume,
+};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Render, Size, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div,
+    ParentElement, Pixels, Render, Size, StatefulInteractiveElement, Styled, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
@@ -25,12 +28,19 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const WIDTH: f32 = 380.0;
+const WIDTH: f32 = 384.0;
 const GAP: f32 = 8.0;
 /// Album art is drawn as `ART_CELLS` x `ART_CELLS` dithered cells.
-const ART_CELLS: u32 = 38;
+const ART_CELLS: u32 = 36;
+/// Rows the network and device lists show before scrolling.
+const LIST_ROWS: f32 = 10.0;
+const SIDECAR_WIDTH: f32 = 304.0;
+/// How long a failed switch shows on its row.
+const FAILED_FOR: Duration = Duration::from_secs(4);
+const FAILED: &str = "Failed";
+const LIST_ROW_HEIGHT: f32 = 32.0;
 
 /// Maps a pointer x to a slider fraction, clamped to `0.0..=1.0`.
 fn slider_value(x: f32, left: f32, width: f32) -> f32 {
@@ -158,6 +168,13 @@ impl ControlCentre {
     }
 }
 
+/// The list open under the tiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Wifi,
+    Bluetooth,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slider {
     Volume,
@@ -183,6 +200,13 @@ struct Panel {
     events: Option<Vec<calendar::Event>>,
     /// Months away from the current one.
     month_offset: i32,
+    list: Option<List>,
+    /// Saved networks in range; `None` until the first read.
+    wifi: Option<Vec<nm::SavedWifi>>,
+    /// The object path of the network or device being switched.
+    pending: Option<String>,
+    /// The object path of the network or device whose switch just failed.
+    failed: Option<String>,
 }
 
 impl Panel {
@@ -193,8 +217,14 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Self {
         let services = cx.global::<Services>().clone();
-        cx.observe(&services.network, |_, _, cx| cx.notify())
-            .detach();
+        // A changed connection changes which saved network is active.
+        cx.observe(&services.network, |this, _, cx| {
+            if this.list == Some(List::Wifi) {
+                Self::load_wifi(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&services.bluetooth, |_, _, cx| cx.notify())
             .detach();
         cx.observe(&services.volume, |_, _, cx| cx.notify())
@@ -221,6 +251,10 @@ impl Panel {
             art: None,
             events: None,
             month_offset: 0,
+            list: None,
+            wifi: None,
+            pending: None,
+            failed: None,
         };
         Self::refresh_caffeine(cx);
         Self::load_calendars(cx);
@@ -230,6 +264,275 @@ impl Panel {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.remove_window();
         self.centre.update(cx, |centre, _| centre.forget());
+    }
+
+    fn toggle_list(&mut self, list: List, cx: &mut Context<Self>) {
+        if self.list == Some(list) {
+            self.list = None;
+        } else {
+            self.list = Some(list);
+            if list == List::Wifi {
+                Self::scan_wifi(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Lists what the last scan found, then again after a fresh one.
+    fn scan_wifi(cx: &mut Context<Self>) {
+        Self::load_wifi(cx);
+        cx.spawn(async move |this, cx| {
+            if cx.background_spawn(nm::scan()).await.is_ok() {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |_, cx| Self::load_wifi(cx));
+            }
+        })
+        .detach();
+    }
+
+    fn load_wifi(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let networks = cx.background_spawn(nm::wifi_networks()).await;
+            let _ = this.update(cx, |this, cx| {
+                let networks = networks.unwrap_or_else(|error| {
+                    eprintln!("couldn't list wi-fi networks: {error:#}");
+                    Vec::new()
+                });
+                if networks
+                    .iter()
+                    .any(|n| n.active && this.pending.as_ref() == Some(&n.connection))
+                {
+                    this.pending = None;
+                }
+                this.wifi = Some(networks);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Starts switching `path`, forgetting an earlier failure.
+    fn start(&mut self, path: String, cx: &mut Context<Self>) {
+        self.failed = None;
+        self.pending = Some(path);
+        cx.notify();
+    }
+
+    /// Stops showing `path` as switching, unless something else started
+    /// since; a failure shows on its row for a few seconds.
+    fn settle(&mut self, path: &str, failed: bool, cx: &mut Context<Self>) {
+        if self.pending.as_deref() != Some(path) {
+            return;
+        }
+        self.pending = None;
+        cx.notify();
+        if !failed {
+            return;
+        }
+
+        self.failed = Some(path.to_owned());
+        let path = path.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FAILED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.failed.as_ref() == Some(&path) {
+                    this.failed = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The row's status text while switching, after a failure, or when on.
+    fn status(
+        &self,
+        path: &str,
+        on: bool,
+        switching: &'static str,
+        on_text: &'static str,
+    ) -> &'static str {
+        if self.pending.as_deref() == Some(path) {
+            switching
+        } else if self.failed.as_deref() == Some(path) {
+            FAILED
+        } else if on {
+            on_text
+        } else {
+            ""
+        }
+    }
+
+    fn join_wifi(&mut self, connection: String, cx: &mut Context<Self>) {
+        self.start(connection.clone(), cx);
+
+        cx.spawn(async move |this, cx| {
+            let saved = connection.clone();
+            let result = cx
+                .background_spawn(async move { nm::activate(&saved).await })
+                .await;
+            if let Err(error) = result {
+                eprintln!("couldn't switch wi-fi network: {error:#}");
+            } else {
+                // Joining finishes later: the reload once it connects settles
+                // it, so still joining after this long means it failed.
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+            }
+            let _ = this.update(cx, |this, cx| this.settle(&connection, true, cx));
+        })
+        .detach();
+    }
+
+    fn switch_device(&mut self, device: bluez::Device, cx: &mut Context<Self>) {
+        self.start(device.path.clone(), cx);
+
+        cx.spawn(async move |this, cx| {
+            let path = device.path.clone();
+            let connect = !device.connected;
+            let result = cx
+                .background_spawn(async move { bluez::set_connected(&path, connect).await })
+                .await;
+            if let Err(error) = &result {
+                eprintln!("couldn't switch {}: {error:#}", device.name);
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.settle(&device.path, result.is_err(), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The open list's rows, or why it has none.
+    fn list(&self, list: List, cx: &mut Context<Self>) -> AnyElement {
+        let rows: Vec<AnyElement> = match list {
+            List::Wifi => {
+                let radio = self
+                    .services
+                    .network
+                    .read(cx)
+                    .state
+                    .as_ref()
+                    .map(|n| n.wireless);
+                match (radio, &self.wifi) {
+                    (None, _) => return list_note("NetworkManager unavailable"),
+                    (Some(false), _) => return list_note("Wi-Fi is off"),
+                    (_, None) => return list_note("Scanning"),
+                    (_, Some(networks)) if networks.is_empty() => {
+                        return list_note("No saved networks in range");
+                    }
+                    (_, Some(networks)) => networks
+                        .iter()
+                        .map(|network| {
+                            let status = self.status(
+                                &network.connection,
+                                network.active,
+                                "Joining",
+                                "Connected",
+                            );
+                            let (connection, active) = (network.connection.clone(), network.active);
+                            list_row(
+                                network.name.clone(),
+                                Some(f32::from(network.strength) / 100.0),
+                                status,
+                                network.active,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if !active {
+                                        this.join_wifi(connection.clone(), cx);
+                                    }
+                                }),
+                            )
+                        })
+                        .collect(),
+                }
+            }
+            List::Bluetooth => {
+                let bluetooth = &self.services.bluetooth.read(cx).bluetooth;
+                match bluetooth.powered {
+                    None => return list_note("No Bluetooth adapter"),
+                    Some(false) => return list_note("Bluetooth is off"),
+                    Some(true) if bluetooth.paired.is_empty() => {
+                        return list_note("No paired devices");
+                    }
+                    Some(true) => bluetooth
+                        .paired
+                        .clone()
+                        .into_iter()
+                        .map(|device| {
+                            let switching = if device.connected {
+                                "Disconnecting"
+                            } else {
+                                "Connecting"
+                            };
+                            let status =
+                                self.status(&device.path, device.connected, switching, "Connected");
+                            list_row(
+                                device.name.clone(),
+                                None,
+                                status,
+                                device.connected,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.pending.as_ref() != Some(&device.path) {
+                                        this.switch_device(device.clone(), cx);
+                                    }
+                                }),
+                            )
+                        })
+                        .collect(),
+                }
+            }
+        };
+
+        div()
+            .id("list")
+            .max_h(px(LIST_ROWS * LIST_ROW_HEIGHT))
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// The open list in its own card, beside the panel.
+    fn sidecar(&self, list: List, cx: &mut Context<Self>) -> AnyElement {
+        let (title, kind) = match list {
+            List::Wifi => ("Wi-Fi", "Saved networks"),
+            List::Bluetooth => ("Bluetooth", "Paired devices"),
+        };
+
+        div()
+            .absolute()
+            .top(px(GAP))
+            .right(px(GAP + WIDTH + GAP))
+            .w(px(SIDECAR_WIDTH))
+            .flex()
+            .flex_col()
+            .bg(rgb(CANVAS))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(HAIRLINE))
+                    .child(
+                        div()
+                            .font_family(SANS_FONT)
+                            .text_size(px(14.))
+                            .text_color(rgb(EMPHASIS))
+                            .child(title),
+                    )
+                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(kind)),
+            )
+            .child(self.list(list, cx))
+            .into_any_element()
     }
 
     fn refresh_caffeine(cx: &mut Context<Self>) {
@@ -282,9 +585,10 @@ impl Panel {
 
         let step = |label: &'static str, delta: i32, cx: &mut Context<Self>| {
             div()
-                .px(px(6.))
+                .px(px(8.))
+                .py(px(2.))
                 .text_color(rgb(MUTED))
-                .hover(|style| style.text_color(rgb(ACCENT)))
+                .hover(|style| style.bg(rgb(PANEL)).text_color(rgb(EMPHASIS)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -300,12 +604,14 @@ impl Panel {
             .flex()
             .justify_between()
             .items_center()
-            .mb(px(8.))
+            .mb(px(12.))
             .child(step("‹", -1, cx))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .font_family(SANS_FONT)
+                    .text_size(px(13.))
                     .text_color(rgb(EMPHASIS))
+                    .hover(|style| style.text_color(rgb(ACCENT)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -314,7 +620,7 @@ impl Panel {
                             cx.notify();
                         }),
                     )
-                    .child(shown.strftime("%B %Y").to_string().to_uppercase()),
+                    .child(shown.strftime("%B %Y").to_string()),
             )
             .child(step("›", 1, cx));
 
@@ -339,28 +645,33 @@ impl Panel {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(5.))
-                .mt(px(12.))
+                .gap(px(4.))
+                .mt(px(16.))
+                .pt(px(12.))
+                .border_t_1()
+                .border_color(rgb(HAIRLINE))
                 .text_size(px(12.))
         };
         let quiet = |text: &'static str| list().child(div().text_color(rgb(MUTED)).child(text));
 
         if self.events.is_none() {
-            return quiet("READING CALENDARS…").into_any_element();
+            return quiet("Reading calendars…").into_any_element();
         }
         let upcoming = calendar::upcoming(events, now.datetime(), 7, 6, local);
         if upcoming.is_empty() {
-            return quiet("NOTHING IN THE NEXT 7 DAYS").into_any_element();
+            return quiet("Nothing in the next 7 days").into_any_element();
         }
 
         let mut list = list();
         let mut day = None;
         for occurrence in upcoming {
             if day != Some(occurrence.date) {
+                let first = day.is_none();
                 day = Some(occurrence.date);
                 list = list.child(
                     div()
-                        .mt(px(4.))
+                        .mt(px(if first { 0. } else { 8. }))
+                        .mb(px(2.))
                         .text_size(px(11.))
                         .text_color(rgb(MUTED))
                         .child(calendar::day_label(occurrence.date, now.date())),
@@ -374,13 +685,14 @@ impl Panel {
                     .flex()
                     .items_baseline()
                     .gap(px(8.))
-                    .child(div().w(px(44.)).text_color(rgb(ACCENT)).child(time))
+                    .child(div().w(px(44.)).text_color(rgb(MUTED)).child(time))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .font_family(SANS_FONT)
                             .text_size(px(13.))
+                            .text_color(rgb(TEXT))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
@@ -388,9 +700,9 @@ impl Panel {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(11.))
                             .text_color(rgb(STRONG))
-                            .child(occurrence.calendar.to_uppercase()),
+                            .child(occurrence.calendar),
                     ),
             );
         }
@@ -475,111 +787,140 @@ impl Panel {
         .detach();
     }
 
+    fn toggle_caffeine(&mut self, cx: &mut Context<Self>) {
+        let Some(on) = self.caffeine else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = cx.background_spawn(caffeine::set(!on)).await {
+                eprintln!("couldn't switch caffeine: {error:#}");
+            }
+            let _ = this.update(cx, |_, cx| Self::refresh_caffeine(cx));
+        })
+        .detach();
+        self.caffeine = Some(!on);
+        cx.notify();
+    }
+
     fn tiles(&self, cx: &mut Context<Self>) -> AnyElement {
         let network = self.services.network.read(cx).state.clone();
         let wireless = network.as_ref().map(|n| n.wireless);
-        let wifi_value = match &network {
-            Some(n) if !n.wireless => "off".to_owned(),
-            Some(nm::Network {
-                link: nm::Link::Wifi { name, .. },
-                ..
-            }) => name.clone(),
-            Some(_) => "on".to_owned(),
-            None => "n/a".to_owned(),
-        };
-
         let bluetooth = self.services.bluetooth.read(cx).bluetooth.clone();
-        let bt_value = match (bluetooth.powered, bluetooth.devices.as_slice()) {
-            (None, _) => "n/a".to_owned(),
-            (Some(false), _) => "off".to_owned(),
-            (Some(true), []) => "on".to_owned(),
-            (Some(true), [one]) => one.clone(),
-            (Some(true), many) => format!("{} dev", many.len()),
-        };
-
         let dnd = self.toasts.read(cx).dnd();
         let caffeine = self.caffeine;
+        let open = self.list;
+        let divider = || div().w(px(1.)).bg(rgb(HAIRLINE));
+
+        let wifi_tile = tile(
+            Icon::Wifi,
+            wifi_value(network.as_ref()),
+            wireless == Some(true),
+            open == Some(List::Wifi),
+            true,
+            cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if let Some(on) = wireless {
+                    cx.background_spawn(async move {
+                        if let Err(error) = nm::set_wireless(!on).await {
+                            eprintln!("couldn't switch wi-fi: {error:#}");
+                        }
+                    })
+                    .detach();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_list(List::Wifi, cx);
+            }),
+        );
+
+        let bt_tile = tile(
+            Icon::Bluetooth,
+            bt_value(&bluetooth),
+            bluetooth.powered == Some(true),
+            open == Some(List::Bluetooth),
+            true,
+            cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if let Some(on) = bluetooth.powered {
+                    cx.background_spawn(async move {
+                        if let Err(error) = bluez::set_powered(!on).await {
+                            eprintln!("couldn't switch bluetooth: {error:#}");
+                        }
+                    })
+                    .detach();
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_list(List::Bluetooth, cx);
+            }),
+        );
+
+        let dnd_tile = tile(
+            Icon::Dnd,
+            if dnd { "On" } else { "Off" }.to_owned(),
+            dnd,
+            false,
+            false,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.toasts.update(cx, Toasts::toggle_dnd);
+            }),
+        );
+
+        let caffeine_tile = tile(
+            Icon::Caffeine,
+            match caffeine {
+                Some(true) => "Awake",
+                Some(false) => "Off",
+                None => "--",
+            }
+            .to_owned(),
+            caffeine == Some(true),
+            false,
+            false,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_caffeine(cx);
+            }),
+        );
 
         div()
             .flex()
             .border_1()
-            .border_color(rgb(BORDER))
-            .child(tile(
-                "WI-FI",
-                wifi_value,
-                wireless == Some(true),
-                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(on) = wireless {
-                        cx.background_spawn(async move {
-                            if let Err(error) = nm::set_wireless(!on).await {
-                                eprintln!("couldn't switch wi-fi: {error:#}");
-                            }
-                        })
-                        .detach();
-                    }
-                }),
-            ))
-            .child(tile(
-                "BT",
-                bt_value,
-                bluetooth.powered == Some(true),
-                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(on) = bluetooth.powered {
-                        cx.background_spawn(async move {
-                            if let Err(error) = bluez::set_powered(!on).await {
-                                eprintln!("couldn't switch bluetooth: {error:#}");
-                            }
-                        })
-                        .detach();
-                    }
-                }),
-            ))
-            .child(tile(
-                "DND",
-                if dnd { "on" } else { "off" }.to_owned(),
-                dnd,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.toasts.update(cx, Toasts::toggle_dnd);
-                }),
-            ))
-            .child(tile(
-                "CAFFEINE",
-                match caffeine {
-                    Some(true) => "awake",
-                    Some(false) => "off",
-                    None => "n/a",
-                }
-                .to_owned(),
-                caffeine == Some(true),
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    let Some(on) = caffeine else {
-                        return;
-                    };
-                    cx.spawn(async move |this, cx| {
-                        if let Err(error) = cx.background_spawn(caffeine::set(!on)).await {
-                            eprintln!("couldn't switch caffeine: {error:#}");
-                        }
-                        let _ = this.update(cx, |_, cx| Self::refresh_caffeine(cx));
-                    })
-                    .detach();
-                    this.caffeine = Some(!on);
-                    cx.notify();
-                }),
-            ))
+            .border_color(rgb(HAIRLINE))
+            .child(wifi_tile)
+            .child(divider())
+            .child(bt_tile)
+            .child(divider())
+            .child(dnd_tile)
+            .child(divider())
+            .child(caffeine_tile)
             .into_any_element()
     }
 
     fn sliders(&self, cx: &mut Context<Self>) -> AnyElement {
         let level = self.services.volume.read(cx).level;
-        let volume = self
+        let vol = self
             .volume_preview
             .or(level.map(|l| if l.muted { 0 } else { l.percent }));
+        let vol_glyph = match (self.volume_preview, level) {
+            (Some(percent), _) => volume::volume_icon(pulse::Volume {
+                percent,
+                muted: false,
+            }),
+            (None, Some(level)) => volume::volume_icon(level),
+            (None, None) => Icon::VolumeMute,
+        };
         #[allow(clippy::cast_precision_loss)]
-        let volume_fill = volume.map_or(0.0, |v| v as f32 / 100.0);
+        let volume_fill = vol.map_or(0.0, |v| v as f32 / 100.0);
         let brightness = self
             .brightness_preview
             .or(self.backlight.as_ref().map(Backlight::fraction));
@@ -588,11 +929,11 @@ impl Panel {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .mt(px(12.))
+            .mt(px(16.))
             .child(slider_row(
-                "VOL",
+                vol_glyph,
                 volume_fill,
-                volume.map_or("--".to_owned(), |v| v.to_string()),
+                vol.map_or("--".to_owned(), |v| format!("{v}%")),
                 self.volume_bounds.clone(),
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
@@ -601,11 +942,11 @@ impl Panel {
                 }),
             ))
             .child(slider_row(
-                "BRI",
+                Icon::Brightness,
                 brightness.unwrap_or(0.0),
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 brightness.map_or("--".to_owned(), |b| {
-                    ((b * 100.0).round() as u32).to_string()
+                    format!("{}%", (b * 100.0).round() as u32)
                 }),
                 self.brightness_bounds.clone(),
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -653,29 +994,35 @@ impl Panel {
             return div()
                 .text_color(rgb(MUTED))
                 .text_size(px(12.))
-                .child("NOTHING PLAYING")
+                .child("Nothing playing")
                 .into_any_element();
         };
 
         let art = self.art_grid(player.track.art.clone().unwrap_or_default(), cx);
 
         let playing = player.status == mpris::Status::Playing;
-        let source = player
+        let raw_source = player
             .player
             .trim_start_matches("org.mpris.MediaPlayer2.")
             .split('.')
             .next()
-            .unwrap_or_default()
-            .to_uppercase();
+            .unwrap_or_default();
+        let source = {
+            let mut chars = raw_source.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        };
 
         div()
             .flex()
-            .gap(px(14.))
+            .gap(px(16.))
             .items_center()
             .child(
                 div()
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(HAIRLINE))
                     .child(dither::grid(ART_CELLS as usize, art, 2.0)),
             )
             .child(
@@ -684,14 +1031,14 @@ impl Panel {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child(format!(
                                 "{} · {source}",
-                                if playing { "NOW PLAYING" } else { "PAUSED" }
+                                if playing { "Now playing" } else { "Paused" }
                             )),
                     )
                     .child(
@@ -717,17 +1064,25 @@ impl Panel {
                     .child(
                         div()
                             .flex()
-                            .gap(px(14.))
-                            .mt(px(6.))
-                            .child(media_button("⏮", TEXT, &player, Control::Previous, cx))
+                            .items_center()
+                            .gap(px(8.))
+                            .mt(px(4.))
+                            .ml(px(-4.))
                             .child(media_button(
-                                if playing { "⏸" } else { "▶" },
+                                Icon::Prev,
+                                TEXT,
+                                &player,
+                                Control::Previous,
+                                cx,
+                            ))
+                            .child(media_button(
+                                if playing { Icon::Pause } else { Icon::Play },
                                 ACCENT,
                                 &player,
                                 Control::PlayPause,
                                 cx,
                             ))
-                            .child(media_button("⏭", TEXT, &player, Control::Next, cx)),
+                            .child(media_button(Icon::Next, TEXT, &player, Control::Next, cx)),
                     ),
             )
             .into_any_element()
@@ -739,8 +1094,8 @@ impl Panel {
             |label: &'static str, colour: u32, action: SessionAction, cx: &mut Context<Self>| {
                 div()
                     .flex_1()
-                    .px(px(6.))
-                    .py(px(10.))
+                    .px(px(8.))
+                    .py(px(12.))
                     .flex()
                     .justify_center()
                     .text_size(px(12.))
@@ -757,49 +1112,56 @@ impl Panel {
             };
 
         let shutdown = if armed {
-            button("AGAIN TO SHUT DOWN", CANVAS, SessionAction::Shutdown, cx).bg(rgb(DANGER))
+            button("Confirm?", CANVAS, SessionAction::Shutdown, cx).bg(rgb(DANGER))
         } else {
-            button("SHUTDOWN", DANGER, SessionAction::Shutdown, cx)
+            button("Shutdown", DANGER, SessionAction::Shutdown, cx)
         };
 
         div()
             .flex()
-            .border_t_1()
-            .border_color(rgb(BORDER))
             .child(
-                button("LOGOUT", TEXT, SessionAction::Logout, cx)
+                button("Logout", TEXT, SessionAction::Logout, cx)
                     .border_r_1()
-                    .border_color(rgb(BORDER)),
+                    .border_color(rgb(HAIRLINE)),
             )
             .child(
-                button("SUSPEND", TEXT, SessionAction::LockAndSuspend, cx)
+                button("Suspend", TEXT, SessionAction::LockAndSuspend, cx)
                     .border_r_1()
-                    .border_color(rgb(BORDER)),
+                    .border_color(rgb(HAIRLINE)),
             )
             .child(
-                button("REBOOT", TEXT, SessionAction::Reboot, cx)
+                button("Reboot", TEXT, SessionAction::Reboot, cx)
                     .border_r_1()
-                    .border_color(rgb(BORDER)),
+                    .border_color(rgb(HAIRLINE)),
             )
             .child(shutdown)
             .into_any_element()
     }
 }
 
-/// The month grid: ISO week numbers down the side, today filled, days with
-/// events underlined.
+/// The month grid: ISO week numbers down the side, today highlighted, days
+/// with events marked by a quiet 2px pixel dot.
 fn month_grid(
     weeks: &[calendar::Week],
     shown: jiff::civil::Date,
     today: jiff::civil::Date,
     marked: &HashSet<jiff::civil::Date>,
 ) -> AnyElement {
-    let cell = || div().flex_1().flex().justify_center().py(px(3.));
+    let cell = || {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .py(px(4.))
+    };
     let week_cell = || {
         div()
             .w(px(32.))
-            .py(px(3.))
-            .text_size(px(10.))
+            .pt(px(4.))
+            .pb(px(8.))
+            .text_size(px(11.))
             .text_color(rgb(STRONG))
     };
 
@@ -810,22 +1172,33 @@ fn month_grid(
         .text_size(px(12.))
         .child(
             div().flex().child(week_cell()).children(
-                ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
-                    .map(|day| cell().text_size(px(10.)).text_color(rgb(STRONG)).child(day)),
+                ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+                    .map(|day| cell().text_size(px(11.)).text_color(rgb(STRONG)).child(day)),
             ),
         );
     for week in weeks {
         let days = week.days.map(|day| {
-            let number = div().px(px(3.)).child(day.day().to_string());
-            let number = if marked.contains(&day) {
-                number.border_b_2().border_color(rgb(SUPPORT))
+            let is_today = day == today;
+            let in_month = day.month() == shown.month();
+            let has_events = marked.contains(&day);
+            let dot_colour = if !has_events {
+                if is_today { ACCENT } else { CANVAS }
+            } else if is_today {
+                CANVAS
+            } else if in_month {
+                STRONG
             } else {
-                number
+                HAIRLINE
             };
-            let base = cell().child(number);
-            if day == today {
+
+            let base = cell()
+                .gap(px(2.))
+                .child(day.day().to_string())
+                .child(div().w(px(2.)).h(px(2.)).bg(rgb(dot_colour)));
+
+            if is_today {
                 base.bg(rgb(ACCENT)).text_color(rgb(CANVAS))
-            } else if day.month() == shown.month() {
+            } else if in_month {
                 base.text_color(rgb(TEXT))
             } else {
                 base.text_color(rgb(BORDER))
@@ -843,58 +1216,161 @@ fn month_grid(
     grid.into_any_element()
 }
 
-/// A padded panel section with a rule under it.
+/// A padded panel section with a quiet hairline rule under it.
 fn section() -> gpui::Div {
     div()
         .px(px(16.))
-        .py(px(14.))
+        .py(px(16.))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(HAIRLINE))
 }
 
 fn tile(
-    label: &'static str,
+    glyph: Icon,
     value: String,
     on: bool,
+    open: bool,
+    has_list: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let (background, label_colour, value_colour) = if on {
-        (ACCENT, CANVAS, CANVAS)
+) -> gpui::Div {
+    let background = if open {
+        RAISED
+    } else if on {
+        PANEL
     } else {
-        (CANVAS, MUTED, EMPHASIS)
+        CANVAS
     };
+    let icon_colour = if on { ACCENT } else { MUTED };
+    let value_colour = if on { EMPHASIS } else { MUTED };
+    let top_rule = if on { ACCENT } else { CANVAS };
 
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .px(px(10.))
-        .py(px(8.))
         .bg(rgb(background))
-        .border_r_1()
-        .border_color(rgb(BORDER))
+        .hover(move |style| style.bg(rgb(if open || on { RAISED } else { PANEL })))
         .on_mouse_down(MouseButton::Left, on_click)
+        .child(div().h(px(2.)).w_full().bg(rgb(top_rule)))
         .child(
             div()
-                .text_size(px(11.))
-                .text_color(rgb(label_colour))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(value_colour))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(value),
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(icon::paint_left(glyph, icon_colour))
+                        .children(has_list.then(|| {
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(if open { ACCENT } else { STRONG }))
+                                .child("▾")
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(value_colour))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(value),
+                ),
         )
 }
 
+/// The Wi-Fi tile's value: the network's name, or the radio's state.
+fn wifi_value(network: Option<&nm::Network>) -> String {
+    match network {
+        Some(n) if !n.wireless => "Off".to_owned(),
+        Some(nm::Network {
+            link: nm::Link::Wifi { name, .. },
+            ..
+        }) => name.clone(),
+        Some(_) => "On".to_owned(),
+        None => "--".to_owned(),
+    }
+}
+
+/// The Bluetooth tile's value: the connected device, a count, or the radio's state.
+fn bt_value(bluetooth: &bluez::Bluetooth) -> String {
+    match (bluetooth.powered, bluetooth.devices.as_slice()) {
+        (None, _) => "--".to_owned(),
+        (Some(false), _) => "Off".to_owned(),
+        (Some(true), []) => "On".to_owned(),
+        (Some(true), [one]) => one.clone(),
+        (Some(true), many) => format!("{} dev", many.len()),
+    }
+}
+
+/// One network or device: the current one is marked by an accent edge.
+fn list_row(
+    name: String,
+    signal: Option<f32>,
+    status: &'static str,
+    current: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .h(px(LIST_ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .border_l_2()
+        .border_color(rgb(if current { ACCENT } else { CANVAS }))
+        .hover(|style| style.bg(rgb(PANEL)))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(rgb(if current { EMPHASIS } else { TEXT }))
+                .child(name),
+        )
+        .children(signal.map(dither::meter))
+        .child(
+            div()
+                .w(px(88.))
+                .flex()
+                .justify_end()
+                .text_size(px(11.))
+                .text_color(rgb(if status == FAILED {
+                    DANGER
+                } else if current {
+                    ACCENT
+                } else {
+                    MUTED
+                }))
+                .child(status),
+        )
+        .into_any_element()
+}
+
+/// The list's place when there is nothing to list.
+fn list_note(note: &'static str) -> AnyElement {
+    div()
+        .h(px(LIST_ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .px(px(16.))
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .child(note)
+        .into_any_element()
+}
+
 fn slider_row(
-    label: &'static str,
+    glyph: Icon,
     fill: f32,
     value: String,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -903,14 +1379,8 @@ fn slider_row(
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .child(
-            div()
-                .w(px(34.))
-                .text_size(px(11.))
-                .text_color(rgb(MUTED))
-                .child(label),
-        )
+        .gap(px(12.))
+        .child(icon::paint(glyph, MUTED))
         .child(
             div()
                 .flex_1()
@@ -919,7 +1389,7 @@ fn slider_row(
         )
         .child(
             div()
-                .w(px(30.))
+                .w(px(36.))
                 .flex()
                 .justify_end()
                 .text_color(rgb(EMPHASIS))
@@ -928,7 +1398,7 @@ fn slider_row(
 }
 
 fn media_button(
-    glyph: &'static str,
+    glyph: Icon,
     colour: u32,
     player: &Playing,
     control: Control,
@@ -936,9 +1406,8 @@ fn media_button(
 ) -> impl IntoElement {
     let bus_name = player.player.clone();
     div()
-        .px(px(4.))
-        .text_color(rgb(colour))
-        .hover(|style| style.text_color(rgb(EMPHASIS)))
+        .p(px(4.))
+        .hover(|style| style.bg(rgb(PANEL)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |_, _: &MouseDownEvent, _, cx| {
@@ -952,13 +1421,32 @@ fn media_button(
                 .detach();
             }),
         )
-        .child(glyph)
+        .child(icon::paint(glyph, colour))
+}
+
+fn key_hint(key: &'static str, action: &'static str) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .px(px(4.))
+                .py(px(1.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(HAIRLINE))
+                .text_color(rgb(MUTED))
+                .child(key),
+        )
+        .child(action)
 }
 
 impl Render for Panel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, date) = clock::format_clock(&jiff::Zoned::now());
         let tiles = self.tiles(cx);
+        let sidecar = self.list.map(|list| self.sidecar(list, cx));
         let sliders = self.sliders(cx);
         let media = self.media(cx);
         let calendar = self.calendar(cx);
@@ -973,7 +1461,12 @@ impl Render for Panel {
             .text_color(rgb(TEXT))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    this.close(window, cx);
+                    // The sidecar closes first, then the panel.
+                    if this.list.take().is_some() {
+                        cx.notify();
+                    } else {
+                        this.close(window, cx);
+                    }
                 }
             }))
             .on_mouse_down(
@@ -1002,7 +1495,6 @@ impl Render for Panel {
                     .bg(rgb(CANVAS))
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .shadow_lg()
                     // Clicks inside the panel never reach the close handler.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -1011,9 +1503,9 @@ impl Render for Panel {
                             .justify_between()
                             .items_center()
                             .px(px(16.))
-                            .py(px(11.))
+                            .py(px(12.))
                             .border_b_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(HAIRLINE))
                             .child(
                                 div()
                                     .font_family(SANS_FONT)
@@ -1030,17 +1522,19 @@ impl Render for Panel {
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap(px(16.))
                             .px(px(16.))
-                            .py(px(7.))
+                            .py(px(8.))
                             .border_t_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(HAIRLINE))
                             .text_size(px(11.))
                             .text_color(rgb(STRONG))
-                            .child("ESC CLOSE")
-                            .child("MOD+N TOGGLE"),
+                            .child(key_hint("Esc", "Close"))
+                            .child(key_hint("Mod+N", "Toggle")),
                     ),
             )
+            .children(sidecar)
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::bluez;
+use crate::icon::{self, Icon};
 use crate::theme::{EMPHASIS, MUTED};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -66,6 +67,10 @@ impl Bluetooth {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self { state }
     }
+
+    pub fn is_visible(&self, cx: &gpui::App) -> bool {
+        bluetooth_value(&self.state.read(cx).bluetooth.devices).is_some()
+    }
 }
 
 impl Render for Bluetooth {
@@ -78,7 +83,7 @@ impl Render for Bluetooth {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child("BT"))
+            .child(icon::paint(Icon::Bluetooth, MUTED))
             .child(
                 div()
                     .max_w(px(160.))

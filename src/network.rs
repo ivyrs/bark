@@ -1,4 +1,4 @@
-use crate::dither;
+use crate::icon::{self, Icon};
 use crate::nm::{self, Link, Network as State};
 use crate::theme::{ACCENT, EMPHASIS, MUTED};
 use futures::StreamExt;
@@ -7,13 +7,13 @@ use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
 };
 
-/// The value after `NET`, and the meter fill when there is a signal to show.
-fn network_parts(network: &State) -> (String, Option<f32>) {
+/// The icon and label value for a network state.
+fn network_parts(network: &State) -> (Icon, String) {
     match &network.link {
-        Link::Offline => ("OFF".to_owned(), None),
-        Link::Wired => ("WIRED".to_owned(), None),
-        Link::Wifi { name, strength } => (name.clone(), Some(f32::from(*strength) / 100.0)),
-        Link::Other { name } => (name.clone(), None),
+        Link::Offline => (Icon::Offline, "Off".to_owned()),
+        Link::Wired => (Icon::Wired, "Wired".to_owned()),
+        Link::Wifi { name, .. } => (Icon::Wifi, name.clone()),
+        Link::Other { name } => (Icon::Wired, name.clone()),
     }
 }
 
@@ -70,39 +70,37 @@ impl Network {
 
 impl Render for Network {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child("NET"));
+        let row = div().flex().items_center().gap(px(8.));
 
         let Some(state) = &self.state.read(cx).state else {
-            return row.child(div().text_color(rgb(MUTED)).child("--"));
+            return row
+                .child(icon::paint(Icon::Offline, MUTED))
+                .child(div().text_color(rgb(MUTED)).child("--"));
         };
 
-        let (value, fill) = network_parts(state);
+        let (glyph, value) = network_parts(state);
         let colour = if state.link == Link::Offline {
             MUTED
         } else {
             EMPHASIS
         };
 
-        row.child(
-            div()
-                .max_w(px(160.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_color(rgb(colour))
-                .child(value),
-        )
-        .children(fill.map(dither::meter))
-        .children(state.vpn.then(|| {
-            div()
-                .text_color(rgb(ACCENT))
-                .text_size(px(11.))
-                .child("VPN")
-        }))
+        row.child(icon::paint(glyph, MUTED))
+            .child(
+                div()
+                    .max_w(px(160.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(colour))
+                    .child(value),
+            )
+            .children(state.vpn.then(|| {
+                div()
+                    .text_color(rgb(ACCENT))
+                    .text_size(px(11.))
+                    .child("VPN")
+            }))
     }
 }
 
@@ -124,16 +122,14 @@ mod tests {
             name: "Hydrangea".to_owned(),
             strength: 70,
         });
-        let (value, fill) = network_parts(&wifi);
-        assert_eq!(value, "Hydrangea");
-        assert!(fill.is_some_and(|fill| (fill - 0.7).abs() < 1e-6));
+        assert_eq!(network_parts(&wifi), (Icon::Wifi, "Hydrangea".to_owned()));
     }
 
     #[test]
     fn wired_parts() {
         assert_eq!(
             network_parts(&state(Link::Wired)),
-            ("WIRED".to_owned(), None)
+            (Icon::Wired, "Wired".to_owned())
         );
     }
 
@@ -141,7 +137,7 @@ mod tests {
     fn offline_parts() {
         assert_eq!(
             network_parts(&state(Link::Offline)),
-            ("OFF".to_owned(), None)
+            (Icon::Offline, "Off".to_owned())
         );
     }
 }

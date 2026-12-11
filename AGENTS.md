@@ -26,6 +26,7 @@ abstractions.
   for the panel (logind backlight, swayidle unit, logout/suspend/power).
 - `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.
 - `src/dither.rs`: ordered (Bayer) dithering and the dithered meter element.
+- `src/icon.rs`: pixel-art icons drawn on the dithering grid (16x16 box).
 - `src/clock.rs`: clock view and its timer task.
 - `src/battery.rs`: battery view.
 - `src/upower.rs`: UPower D-Bus client for the battery (GPUI-free, like the

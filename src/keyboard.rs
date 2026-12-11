@@ -53,6 +53,15 @@ impl KeyboardLayout {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self { state }
     }
+
+    pub fn is_visible(&self, cx: &gpui::App) -> bool {
+        self.state
+            .read(cx)
+            .snapshot()
+            .and_then(|snapshot| snapshot.keyboard.as_ref())
+            .and_then(|layouts| current_label(layouts, &cx.global::<Settings>().0.keyboard.labels))
+            .is_some()
+    }
 }
 
 impl Render for KeyboardLayout {

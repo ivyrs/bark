@@ -1,5 +1,5 @@
-use crate::dither;
-use crate::theme::{EMPHASIS, MUTED};
+use crate::icon::{self, Icon};
+use crate::theme::{ACCENT, DANGER, EMPHASIS, MUTED};
 use crate::upower::{self, State};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -7,25 +7,28 @@ use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
 };
 
-/// The bar's battery label and percentage, e.g. `("BAT", "91%")`.
-fn battery_parts(battery: &upower::Battery) -> (&'static str, String) {
-    let label = match battery.state {
-        State::Charging | State::PendingCharge => "CHG",
-        _ => "BAT",
+/// The bar's battery icon, icon colour, and percentage.
+fn battery_parts(battery: &upower::Battery) -> (Icon, u32, String) {
+    let charging = matches!(battery.state, State::Charging | State::PendingCharge);
+    let glyph = if charging {
+        Icon::Charging
+    } else {
+        Icon::Battery
+    };
+    let colour = if charging {
+        ACCENT
+    } else if battery.percentage.is_finite() && battery.percentage <= 15.0 {
+        DANGER
+    } else {
+        MUTED
     };
 
     // UPower can hand back a non-finite value; never show "NaN%".
     if !battery.percentage.is_finite() {
-        return (label, "--".to_owned());
+        return (glyph, colour, "--".to_owned());
     }
 
-    (label, format!("{:.0}%", battery.percentage))
-}
-
-/// How full the meter is, `0.0..=1.0`.
-#[allow(clippy::cast_possible_truncation)] // a 0..=1 fraction fits an f32
-fn fill(battery: &upower::Battery) -> f32 {
-    (battery.percentage / 100.0).clamp(0.0, 1.0) as f32
+    (glyph, colour, format!("{:.0}%", battery.percentage))
 }
 
 pub struct BatteryState {
@@ -85,18 +88,15 @@ impl Battery {
 impl Render for Battery {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().flex().items_center().gap(px(8.));
-        let label =
-            |text: &'static str| div().text_color(rgb(MUTED)).text_size(px(11.)).child(text);
 
         match &self.state.read(cx).battery {
             Some(battery) => {
-                let (name, percent) = battery_parts(battery);
-                row.child(label(name))
+                let (glyph, icon_colour, percent) = battery_parts(battery);
+                row.child(icon::paint(glyph, icon_colour))
                     .child(div().text_color(rgb(EMPHASIS)).child(percent))
-                    .child(dither::meter(fill(battery)))
             }
             None => row
-                .child(label("BAT"))
+                .child(icon::paint(Icon::Battery, MUTED))
                 .child(div().text_color(rgb(MUTED)).child("--")),
         }
     }
@@ -114,7 +114,15 @@ mod tests {
     fn discharging_reads_bat() {
         assert_eq!(
             battery_parts(&battery(91.6, State::Discharging)),
-            ("BAT", "92%".to_owned())
+            (Icon::Battery, MUTED, "92%".to_owned())
+        );
+    }
+
+    #[test]
+    fn low_battery_uses_danger() {
+        assert_eq!(
+            battery_parts(&battery(12.0, State::Discharging)),
+            (Icon::Battery, DANGER, "12%".to_owned())
         );
     }
 
@@ -122,16 +130,19 @@ mod tests {
     fn charging_reads_chg() {
         assert_eq!(
             battery_parts(&battery(40.0, State::Charging)),
-            ("CHG", "40%".to_owned())
+            (Icon::Charging, ACCENT, "40%".to_owned())
         );
-        assert_eq!(battery_parts(&battery(40.0, State::PendingCharge)).0, "CHG");
+        assert_eq!(
+            battery_parts(&battery(40.0, State::PendingCharge)).0,
+            Icon::Charging
+        );
     }
 
     #[test]
     fn full_reads_bat() {
         assert_eq!(
             battery_parts(&battery(100.0, State::FullyCharged)),
-            ("BAT", "100%".to_owned())
+            (Icon::Battery, MUTED, "100%".to_owned())
         );
     }
 
@@ -139,15 +150,8 @@ mod tests {
     fn non_finite_percentage_reads_dashes() {
         assert_eq!(
             battery_parts(&battery(f64::NAN, State::Discharging)),
-            ("BAT", "--".to_owned())
+            (Icon::Battery, MUTED, "--".to_owned())
         );
-    }
-
-    #[test]
-    fn fill_is_clamped() {
-        assert!((fill(&battery(140.0, State::Charging)) - 1.0).abs() < f32::EPSILON);
-        assert!(fill(&battery(-3.0, State::Unknown)).abs() < f32::EPSILON);
-        assert!((fill(&battery(50.0, State::Discharging)) - 0.5).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::dither;
+use crate::icon::{self, Icon};
 use crate::pulse::{self, Volume as Level};
 use crate::theme::{EMPHASIS, MUTED};
 use futures::StreamExt;
@@ -6,23 +6,25 @@ use futures::channel::mpsc;
 use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
 use std::thread;
 
-/// The bar's volume label and value, e.g. `("VOL", "62")`.
-fn volume_parts(volume: Level) -> (&'static str, String) {
-    if volume.muted {
-        ("VOL", "MUTE".to_owned())
+/// The icon for a volume level.
+pub fn volume_icon(volume: Level) -> Icon {
+    if volume.muted || volume.percent == 0 {
+        Icon::VolumeMute
+    } else if volume.percent < 50 {
+        Icon::VolumeLow
     } else {
-        ("VOL", volume.percent.to_string())
+        Icon::VolumeHigh
     }
 }
 
-/// How full the meter is, `0.0..=1.0`; empty while muted.
-#[allow(clippy::cast_precision_loss)] // percentages are small
-fn fill(volume: Level) -> f32 {
+/// The bar's volume icon and value, e.g. `(Icon::VolumeHigh, "62%")`.
+fn volume_parts(volume: Level) -> (Icon, String) {
+    let glyph = volume_icon(volume);
     if volume.muted {
-        return 0.0;
+        (glyph, "Mute".to_owned())
+    } else {
+        (glyph, format!("{}%", volume.percent))
     }
-
-    (volume.percent as f32 / 100.0).clamp(0.0, 1.0)
 }
 
 pub struct VolumeState {
@@ -80,19 +82,16 @@ impl Volume {
 impl Render for Volume {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().flex().items_center().gap(px(8.));
-        let label =
-            |text: &'static str| div().text_color(rgb(MUTED)).text_size(px(11.)).child(text);
 
         match &self.state.read(cx).level {
             Some(level) => {
-                let (name, value) = volume_parts(*level);
+                let (glyph, value) = volume_parts(*level);
                 let colour = if level.muted { MUTED } else { EMPHASIS };
-                row.child(label(name))
+                row.child(icon::paint(glyph, MUTED))
                     .child(div().text_color(rgb(colour)).child(value))
-                    .child(dither::meter(fill(*level)))
             }
             None => row
-                .child(label("VOL"))
+                .child(icon::paint(Icon::VolumeMute, MUTED))
                 .child(div().text_color(rgb(MUTED)).child("--")),
         }
     }
@@ -108,18 +107,21 @@ mod tests {
 
     #[test]
     fn muted_reads_mute() {
-        assert_eq!(volume_parts(level(62, true)), ("VOL", "MUTE".to_owned()));
+        assert_eq!(
+            volume_parts(level(62, true)),
+            (Icon::VolumeMute, "Mute".to_owned())
+        );
     }
 
     #[test]
     fn percent_reads_number() {
-        assert_eq!(volume_parts(level(62, false)), ("VOL", "62".to_owned()));
-    }
-
-    #[test]
-    fn fill_clamps_and_mutes() {
-        assert!((fill(level(150, false)) - 1.0).abs() < f32::EPSILON);
-        assert!((fill(level(50, false)) - 0.5).abs() < f32::EPSILON);
-        assert!(fill(level(80, true)).abs() < f32::EPSILON);
+        assert_eq!(
+            volume_parts(level(62, false)),
+            (Icon::VolumeHigh, "62%".to_owned())
+        );
+        assert_eq!(
+            volume_parts(level(25, false)),
+            (Icon::VolumeLow, "25%".to_owned())
+        );
     }
 }

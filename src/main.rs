@@ -2,8 +2,8 @@ use compositors::niri;
 use config::{Config, Edge};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayEvent, DisplayId, Entity, Global,
-    IntoElement, ParentElement, PlatformDisplay, QuitMode, Render, Size, Styled, Window,
-    WindowBounds, WindowKind, WindowOptions, div,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, PlatformDisplay, QuitMode, Render,
+    Size, Styled, Window, WindowBounds, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
@@ -26,6 +26,7 @@ mod compositors;
 mod config;
 mod control_centre;
 mod dither;
+mod icon;
 mod ipc;
 mod keyboard;
 mod media;
@@ -86,9 +87,13 @@ impl Bar {
         output: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The DND tag follows the notification state.
-        cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+        // Re-render when optional widgets appear or disappear so flex gaps stay even.
         let services = cx.global::<Services>().clone();
+        cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+        cx.observe(&services.bluetooth, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&services.media, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
 
         Self {
             toasts,
@@ -108,6 +113,9 @@ impl Bar {
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dnd = self.toasts.read(cx).dnd();
+        let show_media = self.media.read(cx).is_visible(cx);
+        let show_bluetooth = self.bluetooth.read(cx).is_visible(cx);
+        let show_keyboard = self.keyboard.read(cx).is_visible(cx);
         let bar = div()
             .size_full()
             .flex()
@@ -123,7 +131,7 @@ impl Render for Bar {
 
         // Equivalent of GTK's CenterBox: the two flex_1 sides share the leftover
         // space equally, so the middle child stays centred on the screen.
-        bar.border_color(rgb(theme::BORDER))
+        bar.border_color(rgb(theme::HAIRLINE))
             .font_family(theme::MONO_FONT)
             .text_size(px(13.))
             .text_color(rgb(theme::TEXT))
@@ -132,9 +140,9 @@ impl Render for Bar {
                     .flex_1()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .child(self.clock.clone())
-                    .child(self.media.clone()),
+                    .children(show_media.then(|| self.media.clone())),
             )
             .child(
                 div()
@@ -158,10 +166,28 @@ impl Render for Bar {
                             .child("DND")
                     }))
                     .child(self.network.clone())
-                    .child(self.bluetooth.clone())
+                    .children(show_bluetooth.then(|| self.bluetooth.clone()))
                     .child(self.volume.clone())
                     .child(self.battery.clone())
-                    .child(self.keyboard.clone()),
+                    .children(show_keyboard.then(|| self.keyboard.clone()))
+                    // TEMPORARY: opens the control centre until Mod+N is bound.
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .border_1()
+                            .border_color(rgb(theme::HAIRLINE))
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::MUTED))
+                            .hover(|style| {
+                                style.bg(rgb(theme::PANEL)).text_color(rgb(theme::EMPHASIS))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                let centre = cx.global::<Bars>().centre.clone();
+                                centre.update(cx, control_centre::ControlCentre::toggle);
+                            })
+                            .child("Control"),
+                    ),
             )
     }
 }

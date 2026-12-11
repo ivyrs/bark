@@ -2,7 +2,7 @@ use crate::Settings;
 use crate::dither;
 use crate::niri_state::{self, NiriState};
 use crate::notifyd::{self, CloseReason, Daemon, Event, Expire, Notification, Urgency};
-use crate::theme::{ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, MONO_FONT, MUTED, SANS_FONT, TEXT};
+use crate::theme::{ACCENT, CANVAS, DANGER, EMPHASIS, HAIRLINE, MONO_FONT, MUTED, SANS_FONT, TEXT};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -15,7 +15,7 @@ use gpui::{
 use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 380.0;
-const HEIGHT: f32 = 92.0;
+const HEIGHT: f32 = 96.0;
 const GAP: f32 = 8.0;
 
 /// How many toasts show at once; the rest wait.
@@ -123,13 +123,13 @@ fn suppressed(dnd: bool, urgency: Urgency) -> bool {
     dnd && urgency != Urgency::Critical
 }
 
-/// `NOW`, `2M`, `2H`.
+/// `now`, `2m`, `2h`.
 fn age_label(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     match secs {
-        0..60 => "NOW".to_owned(),
-        60..3600 => format!("{}M", secs / 60),
-        _ => format!("{}H", secs / 3600),
+        0..60 => "now".to_owned(),
+        60..3600 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
     }
 }
 
@@ -445,7 +445,7 @@ fn card(toast: &Toast, now: Instant, toasts: Entity<Toasts>) -> impl IntoElement
         .flex()
         .bg(rgb(CANVAS))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(HAIRLINE))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             toasts.update(cx, |toasts, cx| toasts.dismiss(id, true, cx));
         })
@@ -463,21 +463,17 @@ fn card(toast: &Toast, now: Instant, toasts: Entity<Toasts>) -> impl IntoElement
                         .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
-                        .px(px(12.))
-                        .pt(px(8.))
+                        .gap(px(4.))
+                        .px(px(16.))
+                        .pt(px(12.))
                         .child(
                             div()
                                 .flex()
                                 .justify_between()
                                 .font_family(MONO_FONT)
                                 .text_size(px(11.))
-                                .line_height(px(14.))
-                                .child(
-                                    div()
-                                        .text_color(rgb(rule))
-                                        .child(toast.note.app.to_uppercase()),
-                                )
+                                .line_height(px(16.))
+                                .child(div().text_color(rgb(rule)).child(toast.note.app.clone()))
                                 .child(div().text_color(rgb(MUTED)).child(age_label(
                                     now.saturating_duration_since(toast.arrived),
                                 ))),
@@ -681,9 +677,9 @@ mod tests {
 
     #[test]
     fn age_labels() {
-        assert_eq!(age_label(secs(10)), "NOW");
-        assert_eq!(age_label(secs(125)), "2M");
-        assert_eq!(age_label(secs(2 * 3600 + 5)), "2H");
+        assert_eq!(age_label(secs(10)), "now");
+        assert_eq!(age_label(secs(125)), "2m");
+        assert_eq!(age_label(secs(2 * 3600 + 5)), "2h");
     }
 
     #[test]

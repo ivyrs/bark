@@ -9,6 +9,8 @@
 pub const CANVAS: u32 = 0x0014_1316;
 pub const PANEL: u32 = 0x0025_2427;
 pub const RAISED: u32 = 0x0037_3639;
+/// Quiet hairline for internal rules and dividers (~12% contrast on canvas).
+pub const HAIRLINE: u32 = 0x002c_2b2f;
 pub const BORDER: u32 = 0x004a_494c;
 pub const STRONG: u32 = 0x0088_878a;
 pub const TEXT: u32 = 0x00cb_cace;
@@ -34,4 +36,4 @@ pub const MONO_FONT: &str = "Aporetic Sans Mono";
 /// Body text until Sora is bundled.
 pub const SANS_FONT: &str = "Aporetic Sans";
 
-pub const BAR_HEIGHT: f32 = 30.0;
+pub const BAR_HEIGHT: f32 = 32.0;

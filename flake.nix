@@ -2,28 +2,49 @@
   description = "bark";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # gpui needs a newer rustc than nixpkgs ships yet; devenv uses this too.
+    # gpui needs a newer rustc than nixpkgs ships yet.
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
-  outputs = { self, nixpkgs, rust-overlay, ... }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      git-hooks,
+      ...
+    }:
     let
       lib = nixpkgs.lib;
-      systems = builtins.filter
-        (system: (lib.systems.elaborate system).isLinux)
-        lib.systems.flakeExposed;
+      systems = builtins.filter (system: (lib.systems.elaborate system).isLinux) lib.systems.flakeExposed;
       forAllSystems = lib.genAttrs systems;
+
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+        };
+
+      # GPUI loads these with dlopen at runtime.
+      runtimeLibs =
+        pkgs: with pkgs; [
+          wayland
+          libxkbcommon
+          vulkan-loader
+        ];
 
       # Bark built with the given cargo features (plugins).
       barkFor =
         system: features:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
+          pkgs = pkgsFor system;
           rust = pkgs.rust-bin.stable.latest.minimal;
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rust;
@@ -55,16 +76,7 @@
           # GPUI loads wayland, xkbcommon and vulkan with dlopen at runtime,
           # so they have to be on the binary's runpath.
           postFixup = ''
-            patchelf --add-rpath ${
-              lib.makeLibraryPath (
-                with pkgs;
-                [
-                  wayland
-                  libxkbcommon
-                  vulkan-loader
-                ]
-              )
-            } $out/bin/bark
+            patchelf --add-rpath ${lib.makeLibraryPath (runtimeLibs pkgs)} $out/bin/bark
           '';
         };
     in
@@ -76,5 +88,65 @@
       packages = forAllSystems (system: {
         default = barkFor system [ ];
       });
+
+      devShells = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+          rust = pkgs.rust-bin.stable.latest.default.override {
+            extensions = [
+              "clippy"
+              "rustfmt"
+              "rust-analyzer"
+              "rust-src"
+            ];
+          };
+          hooks = git-hooks.lib.${system}.run {
+            src = ./.;
+            hooks = {
+              clippy = {
+                enable = true;
+                packageOverrides = {
+                  cargo = rust;
+                  clippy = rust;
+                };
+              };
+              rustfmt = {
+                enable = true;
+                packageOverrides = {
+                  cargo = rust;
+                  rustfmt = rust;
+                };
+              };
+            };
+          };
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              rust
+            ]
+            ++ hooks.enabledPackages
+            ++ (with pkgs; [
+              pkg-config
+              fontconfig
+              freetype
+              bacon
+              cargo-nextest
+              watchexec
+              just
+              nixfmt
+            ])
+            ++ runtimeLibs pkgs;
+
+            LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibs pkgs);
+            # The clock and calendar tests read named time zones.
+            TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+
+            # Installs the clippy and rustfmt pre-commit hooks.
+            shellHook = hooks.shellHook;
+          };
+        }
+      );
     };
 }

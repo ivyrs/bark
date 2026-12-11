@@ -29,7 +29,9 @@ cargo build --release --locked
 
 ## hacking
 
-this project uses devenv, so install that then run `devenv shell`
+run `nix develop` for the toolchain (with clippy, rustfmt and rust-analyzer)
+and the libraries GPUI needs. it also installs clippy and rustfmt as git
+pre-commit hooks.
 
 ## usage
 

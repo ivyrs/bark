@@ -36,6 +36,7 @@ mod niri_state;
 mod nm;
 mod notifyd;
 mod outputs;
+mod plugins;
 mod pulse;
 mod session;
 mod theme;
@@ -303,8 +304,12 @@ fn open_bars(displays: Vec<Rc<dyn PlatformDisplay>>, cx: &mut App) {
 /// why; an edge change reopens the bars.
 fn reload(cx: &mut App) -> Result<(), String> {
     let config = config::load().map_err(|error| format!("{error:#}"))?;
+    let (plugin_settings, unknown) =
+        plugins::parse(&config.plugins).map_err(|error| format!("{error:#}"))?;
     let edge_changed = config.bar.edge != cx.global::<Settings>().0.bar.edge;
     cx.set_global(Settings(config));
+    cx.set_global(plugin_settings);
+    warn_unknown_plugins(&unknown);
 
     if edge_changed {
         let displays: Vec<_> = cx.global::<Bars>().windows.keys().copied().collect();
@@ -316,6 +321,12 @@ fn reload(cx: &mut App) -> Result<(), String> {
 
     cx.refresh_windows();
     Ok(())
+}
+
+fn warn_unknown_plugins(unknown: &[String]) {
+    for name in unknown {
+        eprintln!("no plugin named {name} in this build; [plugins.{name}] ignored");
+    }
 }
 
 fn run_command(command: ipc::Command, cx: &mut App) {
@@ -372,7 +383,13 @@ fn start(cx: &mut App) {
         eprintln!("config ignored, using defaults: {error:#}");
         Config::default()
     });
+    let (plugin_settings, unknown) = plugins::parse(&config.plugins).unwrap_or_else(|error| {
+        eprintln!("plugin config ignored, using defaults: {error:#}");
+        (plugins::Settings::default(), Vec::new())
+    });
     cx.set_global(Settings(config));
+    cx.set_global(plugin_settings);
+    warn_unknown_plugins(&unknown);
 
     let services = Services {
         network: cx.new(network::NetworkState::new),

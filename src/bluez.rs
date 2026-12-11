@@ -31,6 +31,11 @@ pub struct Device {
     pub path: String,
     pub name: String,
     pub connected: bool,
+    /// `BlueZ`'s `Address`, like `AA:BB:CC:DD:EE:FF`.
+    pub address: String,
+    /// `BlueZ`'s `Modalias`, like `bluetooth:v004Cp2014d0100`: vendor,
+    /// product and version, for recognising a kind of device.
+    pub modalias: Option<String>,
 }
 
 /// The first adapter's object path and whether it is powered.
@@ -73,15 +78,22 @@ fn paired(objects: &ManagedObjects) -> Vec<Device> {
                 return None;
             }
 
-            let name = ["Alias", "Name", "Address"].iter().find_map(|key| {
+            let text = |key: &str| {
                 device
-                    .get(*key)
+                    .get(key)
                     .and_then(|value| String::try_from(value.clone()).ok())
-            })?;
+            };
+            let address = text("Address")?;
+            let name = ["Alias", "Name"]
+                .iter()
+                .find_map(|key| text(key))
+                .unwrap_or_else(|| address.clone());
             Some(Device {
                 path: path.to_string(),
                 name,
                 connected: flag(device, "Connected"),
+                address,
+                modalias: text("Modalias"),
             })
         })
         .collect();
@@ -224,7 +236,81 @@ mod tests {
             path: format!("/org/bluez/hci0/{name}"),
             name: name.to_owned(),
             connected,
+            address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            modalias: None,
         }
+    }
+
+    fn string(value: &str) -> OwnedVariant {
+        OwnedVariant::from(zbus::Str::from(value.to_owned()))
+    }
+
+    fn boolean(value: bool) -> OwnedVariant {
+        OwnedVariant::from(value)
+    }
+
+    /// One `Device1` object per entry, as `GetManagedObjects` returns them.
+    fn objects(devices: &[(&str, &[(&str, OwnedVariant)])]) -> ManagedObjects {
+        devices
+            .iter()
+            .map(|(name, properties)| {
+                let path = format!("/org/bluez/hci0/{name}");
+                let properties: HashMap<String, OwnedVariant> = properties
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect();
+                let interfaces = HashMap::from([(
+                    zbus::names::InterfaceName::from_static_str_unchecked(DEVICE).into(),
+                    properties,
+                )]);
+                (
+                    zbus::ObjectPath::from_string_unchecked(path).into(),
+                    interfaces,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paired_devices_carry_address_and_modalias() {
+        let fixture = objects(&[(
+            "buds",
+            &[
+                ("Paired", boolean(true)),
+                ("Connected", boolean(true)),
+                ("Alias", string("Buds")),
+                ("Address", string("AA:BB:CC:DD:EE:FF")),
+                ("Modalias", string("bluetooth:v004Cp2014d0100")),
+            ],
+        )]);
+        let devices = paired(&fixture);
+        assert_eq!(devices[0].address, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(
+            devices[0].modalias.as_deref(),
+            Some("bluetooth:v004Cp2014d0100")
+        );
+    }
+
+    #[test]
+    fn missing_modalias_is_none() {
+        let fixture = objects(&[(
+            "mouse",
+            &[
+                ("Paired", boolean(true)),
+                ("Alias", string("Mouse")),
+                ("Address", string("11:22:33:44:55:66")),
+            ],
+        )]);
+        assert_eq!(paired(&fixture)[0].modalias, None);
+    }
+
+    #[test]
+    fn device_without_address_is_skipped() {
+        let fixture = objects(&[(
+            "odd",
+            &[("Paired", boolean(true)), ("Alias", string("Odd"))],
+        )]);
+        assert_eq!(paired(&fixture).len(), 0);
     }
 
     #[test]

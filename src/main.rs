@@ -2,8 +2,8 @@ use compositors::niri;
 use config::{Config, Edge};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayEvent, DisplayId, Entity, Global,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, PlatformDisplay, QuitMode, Render,
-    Size, Styled, Window, WindowBounds, WindowKind, WindowOptions, div,
+    IntoElement, ParentElement, PlatformDisplay, QuitMode, Render, Size, Styled, Window,
+    WindowBounds, WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
@@ -169,25 +169,7 @@ impl Render for Bar {
                     .children(show_bluetooth.then(|| self.bluetooth.clone()))
                     .child(self.volume.clone())
                     .child(self.battery.clone())
-                    .children(show_keyboard.then(|| self.keyboard.clone()))
-                    // TEMPORARY: opens the control centre until Mod+N is bound.
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .border_1()
-                            .border_color(rgb(theme::HAIRLINE))
-                            .text_size(px(11.))
-                            .text_color(rgb(theme::MUTED))
-                            .hover(|style| {
-                                style.bg(rgb(theme::PANEL)).text_color(rgb(theme::EMPHASIS))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                let centre = cx.global::<Bars>().centre.clone();
-                                centre.update(cx, control_centre::ControlCentre::toggle);
-                            })
-                            .child("Control"),
-                    ),
+                    .children(show_keyboard.then(|| self.keyboard.clone())),
             )
     }
 }

@@ -3,10 +3,7 @@
 use crate::bluez;
 use crate::plugins::Settings;
 use crate::theme::{MONO_FONT, MUTED};
-use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px,
-    rgb,
-};
+use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, div, px, rgb};
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -37,8 +34,6 @@ pub fn bluetooth_device(device: &bluez::Device, cx: &mut App) -> Option<AnyEleme
             .font_family(MONO_FONT)
             .text_size(px(11.))
             .text_color(rgb(MUTED))
-            // Clicks here are not the row's.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(text)
             .into_any_element(),
     )

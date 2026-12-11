@@ -90,7 +90,9 @@ mod tests {
     #[test]
     fn example_table_is_read() -> Result<()> {
         let config = config::parse("[plugins.example]\nall = true\n")?;
-        assert!(parse(&config.plugins)?.0.example.all);
+        let (settings, unknown) = parse(&config.plugins)?;
+        assert!(settings.example.all);
+        assert_eq!(unknown, Vec::<String>::new());
         Ok(())
     }
 

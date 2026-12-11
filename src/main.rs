@@ -1,5 +1,5 @@
 use compositors::niri;
-use config::{Config, Edge};
+use config::{Config, Edge, Source};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayEvent, DisplayId, Entity, Global,
     IntoElement, ParentElement, PlatformDisplay, QuitMode, Render, Size, Styled, Window,
@@ -218,6 +218,10 @@ fn bar_options(display: DisplayId, edge: Edge) -> WindowOptions {
 }
 
 fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
+    // Before the bar's early return, so `reload` can add backdrops to bars
+    // that are already open. It does nothing for a display that has one.
+    backdrop::open(display, output.clone(), cx);
+
     let bars = cx.global_mut::<Bars>();
     if bars.windows.contains_key(&display) {
         return;
@@ -226,8 +230,6 @@ fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
     let state = bars.state.clone();
     let toasts = bars.toasts.clone();
     let edge = cx.global::<Settings>().0.bar.edge;
-
-    backdrop::open(display, output.clone(), cx);
 
     let window = cx.open_window(bar_options(display, edge), |_, cx| {
         cx.new(|cx| Bar::new(state, toasts, output, cx))
@@ -239,7 +241,7 @@ fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
             match cx.global_mut::<Bars>().windows.get_mut(&display) {
                 Some(slot) => *slot = Some(handle),
                 // The display went away while the window was opening.
-                None => remove_window(handle, cx),
+                None => remove_window(handle, "bar", cx),
             }
         }),
         Err(error) => cx.update(|cx| {
@@ -257,19 +259,19 @@ fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
     .detach();
 }
 
-fn remove_window(handle: AnyWindowHandle, cx: &mut App) {
+fn remove_window(handle: AnyWindowHandle, label: &str, cx: &mut App) {
     // Fails if the compositor already closed the surface; nothing to do then.
     if handle
         .update(cx, |_, window, _| window.remove_window())
         .is_err()
     {
-        eprintln!("bar window was already closed");
+        eprintln!("{label} window was already closed");
     }
 }
 
 fn close_bar(display: DisplayId, cx: &mut App) {
     if let Some(Some(handle)) = cx.global_mut::<Bars>().windows.remove(&display) {
-        remove_window(handle, cx);
+        remove_window(handle, "bar", cx);
     }
 }
 
@@ -311,6 +313,9 @@ fn reload(cx: &mut App) -> Result<(), String> {
     let (plugin_settings, unknown) =
         plugins::parse(&config.plugins).map_err(|error| format!("{error:#}"))?;
     let edge_changed = config.bar.edge != cx.global::<Settings>().0.bar.edge;
+    let old_wallpaper = cx.global::<Settings>().0.wallpaper.clone();
+    let wallpaper_changed = config.wallpaper != old_wallpaper;
+    let wallpaper = config.wallpaper.clone();
     cx.set_global(Settings(config));
     cx.set_global(plugin_settings);
     warn_unknown_plugins(&unknown);
@@ -321,6 +326,18 @@ fn reload(cx: &mut App) -> Result<(), String> {
             close_bar(display, cx);
         }
         open_bars(cx.displays(), cx);
+    }
+
+    if wallpaper_changed {
+        // Backdrops read the settings when they render, so a new generation
+        // is what makes them pick up the change.
+        backdrop::apply(&wallpaper, cx);
+        match (old_wallpaper.source, wallpaper.source) {
+            (old, new) if old == new => {}
+            (_, Source::None) => backdrop::close_all(cx),
+            // Opens only the backdrops that are missing; the bars stay put.
+            _ => open_bars(cx.displays(), cx),
+        }
     }
 
     cx.refresh_windows();
@@ -344,6 +361,7 @@ fn run_command(command: ipc::Command, cx: &mut App) {
             let centre = cx.global::<Bars>().centre.clone();
             centre.update(cx, control_centre::ControlCentre::toggle);
         }
+        ipc::Command::WallpaperNext => backdrop::next(cx),
         ipc::Command::Reload => {
             if let Err(error) = reload(cx) {
                 eprintln!("reload failed: {error}");

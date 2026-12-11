@@ -209,6 +209,14 @@ pub fn dissolve(old: &Grid, new: &Grid, step: u32, steps: u32) -> Grid {
     }
 }
 
+/// The frames of a dissolve from `old` to `new` for steps `1..=steps`; the
+/// last one is `new`.
+pub fn transition(old: &Grid, new: &Grid, steps: u32) -> Vec<Grid> {
+    (1..=steps)
+        .map(|step| dissolve(old, new, step, steps))
+        .collect()
+}
+
 /// Expands `grid` into `width` x `height` pixels of `cell_px` squares, using
 /// `palette` (`0xRRGGBB`); cells at the right and bottom edges are cropped.
 ///
@@ -353,6 +361,24 @@ mod tests {
                 .sum::<usize>(),
             32
         );
+    }
+
+    #[test]
+    fn transition_has_eight_frames_ending_new() {
+        let (old, new) = (uniform(0, 8, 8), uniform(1, 8, 8));
+        let frames = transition(&old, &new, 8);
+
+        assert_eq!(frames.len(), 8);
+        assert_eq!(frames.last(), Some(&new));
+
+        let lit = |frame: &Grid| {
+            frame
+                .cells
+                .iter()
+                .map(|&cell| usize::from(cell))
+                .sum::<usize>()
+        };
+        assert!(frames.windows(2).all(|pair| lit(&pair[0]) <= lit(&pair[1])));
     }
 
     #[test]

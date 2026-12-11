@@ -7,24 +7,62 @@ use crate::wallpaper::{self, Grid};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, Global, ImageSource,
     IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, Size, Styled, StyledImage,
-    Window, WindowBounds, WindowKind, WindowOptions, div, img,
+    Task, Window, WindowBounds, WindowKind, WindowOptions, div, img,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, rgb,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Frames in a dissolve between two wallpapers, and the time between them.
+const TRANSITION_STEPS: u32 = 8;
+const TRANSITION_FRAME: Duration = Duration::from_millis(125);
 
 /// Which wallpaper is current. Every backdrop renders its own output's
 /// version of this generation.
 pub struct WallpaperState {
     pub generation: u64,
+    /// Moves to the next wallpaper every `interval`; dropping it stops it.
+    timer: Option<Task<()>>,
+}
+
+impl WallpaperState {
+    /// Moves every backdrop on to a new wallpaper.
+    pub fn next(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        cx.notify();
+    }
+
+    /// Takes new settings: restarts the timer and shows a new wallpaper, so
+    /// the backdrops render with the new settings.
+    pub fn apply(&mut self, config: &Wallpaper, cx: &mut Context<Self>) {
+        self.set_timer(config.interval, cx);
+        self.next(cx);
+    }
+
+    /// Runs `next` every `interval` seconds, or never when it is 0.
+    fn set_timer(&mut self, interval: u64, cx: &mut Context<Self>) {
+        self.timer = (interval > 0).then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(interval))
+                        .await;
+                    // An error means the state is gone.
+                    if this.update(cx, WallpaperState::next).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+    }
 }
 
 /// Every open backdrop, keyed by the display it covers. `None` marks one
 /// whose window is still opening.
 pub struct Backdrops {
-    state: Entity<WallpaperState>,
+    pub state: Entity<WallpaperState>,
     windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
 }
 
@@ -36,7 +74,15 @@ pub fn init(cx: &mut App) {
     let generation = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    let state = cx.new(|_| WallpaperState { generation });
+    let interval = cx.global::<crate::Settings>().0.wallpaper.interval;
+    let state = cx.new(|cx| {
+        let mut state = WallpaperState {
+            generation,
+            timer: None,
+        };
+        state.set_timer(interval, cx);
+        state
+    });
     cx.set_global(Backdrops {
         state,
         windows: HashMap::new(),
@@ -105,7 +151,7 @@ pub fn open(display: DisplayId, output: Option<String>, cx: &mut App) {
             match cx.global_mut::<Backdrops>().windows.get_mut(&display) {
                 Some(slot) => *slot = Some(handle),
                 // The display went away while the window was opening.
-                None => crate::remove_window(handle, cx),
+                None => crate::remove_window(handle, "wallpaper", cx),
             }
         }),
         Err(error) => cx.update(|cx| {
@@ -119,8 +165,28 @@ pub fn open(display: DisplayId, output: Option<String>, cx: &mut App) {
 /// Closes the backdrop on `display`, if there is one.
 pub fn close(display: DisplayId, cx: &mut App) {
     if let Some(Some(handle)) = cx.global_mut::<Backdrops>().windows.remove(&display) {
-        crate::remove_window(handle, cx);
+        crate::remove_window(handle, "wallpaper", cx);
     }
+}
+
+/// Closes every backdrop.
+pub fn close_all(cx: &mut App) {
+    let displays: Vec<_> = cx.global::<Backdrops>().windows.keys().copied().collect();
+    for display in displays {
+        close(display, cx);
+    }
+}
+
+/// Moves every backdrop on to a new wallpaper.
+pub fn next(cx: &mut App) {
+    let state = cx.global::<Backdrops>().state.clone();
+    state.update(cx, WallpaperState::next);
+}
+
+/// Applies changed settings: restarts the timer and re-renders every backdrop.
+pub fn apply(config: &Wallpaper, cx: &mut App) {
+    let state = cx.global::<Backdrops>().state.clone();
+    state.update(cx, |state, cx| state.apply(config, cx));
 }
 
 /// What an image was rendered for: physical width, height and generation.
@@ -129,13 +195,17 @@ type Key = (u32, u32, u64);
 struct Backdrop {
     output: Option<String>,
     state: Entity<WallpaperState>,
-    /// The dithered cells behind `image`, kept for transitions.
+    /// The dithered cells of the frame on screen, kept for transitions.
     grid: Option<Grid>,
     image: Option<Arc<RenderImage>>,
-    /// What `image` shows.
+    /// What `image` is (heading) for. During a transition `image` is a frame
+    /// on the way to it.
     rendered: Option<Key>,
-    /// What is being rendered now.
-    pending: Option<Key>,
+    /// What is rendering, or finished rendering, and the task doing it.
+    /// Dropping the task cancels the render.
+    rendering: Option<(Key, Task<()>)>,
+    /// The dissolve in progress. Dropping it cancels it.
+    transition: Option<Task<()>>,
 }
 
 impl Backdrop {
@@ -149,11 +219,13 @@ impl Backdrop {
             grid: None,
             image: None,
             rendered: None,
-            pending: None,
+            rendering: None,
+            transition: None,
         }
     }
 
-    /// Starts rendering `key` on the background executor.
+    /// Starts rendering `key` on the background executor, replacing (and so
+    /// cancelling) any render already running.
     fn render_in_background(
         &mut self,
         key: Key,
@@ -161,44 +233,132 @@ impl Backdrop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending = Some(key);
-
         let settings = cx.global::<crate::Settings>().0.wallpaper.clone();
         let output = self.output.clone();
         let (width, height, generation) = key;
-        let task = cx.background_spawn(async move {
-            let (grid, image) = generate(
-                &settings,
-                output.as_deref(),
-                generation,
-                width,
-                height,
-                scale,
-            );
-            (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+        let task = cx.background_spawn({
+            let settings = settings.clone();
+            async move {
+                let (grid, image) = generate(
+                    &settings,
+                    output.as_deref(),
+                    generation,
+                    width,
+                    height,
+                    scale,
+                );
+                (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+            }
         });
 
-        cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let (grid, image) = task.await;
             // An error means the window is gone: nothing to show.
             this.update_in(cx, |this, window, cx| {
-                // A newer request replaced this one while it rendered.
-                if this.pending != Some(key) {
-                    return;
-                }
-                this.pending = None;
-                this.rendered = Some(key);
-                this.grid = Some(grid);
-                if let Some(old) = this.image.replace(image) {
-                    // Still on screen until the next frame; gpui defers the
-                    // drop until the atlas no longer needs it.
-                    window.drop_image(old).ok();
-                }
-                cx.notify();
+                this.show(key, grid, image, &settings, scale, window, cx);
             })
             .ok();
-        })
-        .detach();
+        });
+        self.rendering = Some((key, task));
+    }
+
+    /// Shows a rendered wallpaper: a dissolve from what is on screen when it
+    /// has the same size, otherwise a plain swap.
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        key: Key,
+        grid: Grid,
+        image: Arc<RenderImage>,
+        settings: &Wallpaper,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_size = self
+            .rendered
+            .is_some_and(|(width, height, _)| (width, height) == (key.0, key.1));
+        let old = self
+            .grid
+            .clone()
+            .filter(|old| same_size && (old.cols, old.rows) == (grid.cols, grid.rows));
+
+        self.rendered = Some(key);
+        // Whatever was dissolving is superseded; its frame stays up until
+        // the first new one.
+        self.transition = None;
+
+        match old {
+            Some(old) => self.dissolve(&old, grid, image, settings, scale, key, window, cx),
+            None => self.set_frame(grid, image, window, cx),
+        }
+    }
+
+    /// Puts `image` (showing `grid`) on screen and drops the image it
+    /// replaces.
+    fn set_frame(
+        &mut self,
+        grid: Grid,
+        image: Arc<RenderImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.grid = Some(grid);
+        if let Some(old) = self.image.replace(image) {
+            // Still on screen until the next frame; gpui defers the drop
+            // until the atlas no longer needs it.
+            window.drop_image(old).ok();
+        }
+        cx.notify();
+    }
+
+    /// Plays the dissolve from `old` to `new`, a frame every
+    /// `TRANSITION_FRAME`. `image` is `new`, already rendered.
+    #[allow(clippy::too_many_arguments)]
+    fn dissolve(
+        &mut self,
+        old: &Grid,
+        new: Grid,
+        image: Arc<RenderImage>,
+        settings: &Wallpaper,
+        scale: f32,
+        key: Key,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut frames = wallpaper::transition(old, &new, TRANSITION_STEPS);
+        // The last frame is `new`, which is already rendered.
+        frames.pop();
+
+        let colours = wallpaper::palette(settings.palette);
+        let cell = cell_px(settings.cell, scale);
+        let (width, height, _) = key;
+
+        self.transition = Some(cx.spawn_in(window, async move |this, cx| {
+            for frame in frames {
+                cx.background_executor().timer(TRANSITION_FRAME).await;
+                let (frame, image) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let pixels = wallpaper::pixels(&frame, cell, width, height, colours);
+                        let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+                        (frame, image)
+                    })
+                    .await;
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.set_frame(frame, image, window, cx);
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+
+            cx.background_executor().timer(TRANSITION_FRAME).await;
+            this.update_in(cx, |this, window, cx| {
+                this.set_frame(new, image, window, cx);
+            })
+            .ok();
+        }));
     }
 }
 
@@ -207,10 +367,20 @@ impl Render for Backdrop {
         let scale = window.scale_factor();
         let (width, height) = physical_size(window.viewport_size(), scale);
         let key = (width, height, self.state.read(cx).generation);
+        let cell = cell_px(cx.global::<crate::Settings>().0.wallpaper.cell, scale);
 
-        // The surface has no size until the compositor configures it.
-        let wanted = width > 0 && height > 0;
-        if wanted && self.rendered != Some(key) && self.pending != Some(key) {
+        if self.rendered == Some(key) {
+            // Back to what is on screen (or heading there), e.g. after a
+            // resize and back: whatever is rendering is stale.
+            self.rendering = None;
+        } else if self.rendering.as_ref().map(|(wanted, _)| *wanted) != Some(key)
+            // gpui clamps a layer-shell surface to 1x1 until the compositor
+            // configures it, and draws it once like that. Rendering a
+            // wallpaper for that would be a waste, so wait for a size that
+            // holds at least one cell.
+            && width >= cell
+            && height >= cell
+        {
             self.render_in_background(key, scale, window, cx);
         }
 

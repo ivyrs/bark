@@ -28,9 +28,6 @@ pub fn bluetooth_device(device: &bluez::Device, cx: &mut App) -> Option<AnyEleme
     let text = line(device, &cx.global::<Settings>().example)?;
     Some(
         div()
-            // Under the row's name: its 12px padding and 2px edge.
-            .pl(px(14.))
-            .pb(px(6.))
             .font_family(MONO_FONT)
             .text_size(px(11.))
             .text_color(rgb(MUTED))

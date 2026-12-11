@@ -469,7 +469,18 @@ impl Panel {
                             };
                             let status =
                                 self.status(&device.path, device.connected, switching, "Connected");
+                            // Plugin content sits under the row, inside its edge and
+                            // padding, so it reads as part of that device.
                             let extras = plugins::bluetooth_device(&device, cx);
+                            let edge = if device.connected { ACCENT } else { CANVAS };
+                            let extras = (!extras.is_empty()).then(|| {
+                                div()
+                                    .px(px(12.))
+                                    .pb(px(6.))
+                                    .border_l_2()
+                                    .border_color(rgb(edge))
+                                    .children(extras)
+                            });
                             div()
                                 .child(list_row(
                                     device.name.clone(),

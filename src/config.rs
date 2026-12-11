@@ -67,16 +67,86 @@ pub struct Calendar {
 
 impl Calendar {
     pub fn dir(&self) -> PathBuf {
-        let home = env::var_os("HOME").map_or_default(PathBuf::from);
         match &self.path {
-            Some(path) => match path.strip_prefix("~/") {
-                Some(rest) => home.join(rest),
-                None => PathBuf::from(path),
-            },
+            Some(path) => expand_home(path),
             None => env::var_os("XDG_DATA_HOME")
-                .map_or_else(|| home.join(".local/share"), PathBuf::from)
+                .map_or_else(|| home().join(".local/share"), PathBuf::from)
                 .join("calendars"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// Generated fractal-noise clouds.
+    #[default]
+    Blobs,
+    /// A random picture from `directory`.
+    Photos,
+    /// No wallpaper.
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Palette {
+    /// The canvas and the accent.
+    #[default]
+    Duotone,
+    /// The whole dither ramp.
+    Ramp,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Wallpaper {
+    pub source: Source,
+    /// Where `photos` looks; `~/` is expanded.
+    pub directory: Option<String>,
+    /// Seconds between new wallpapers; 0 means never.
+    pub interval: u64,
+    /// Cell size in logical pixels.
+    pub cell: u32,
+    pub palette: Palette,
+    /// Added to the field after contrast, `-1.0..=1.0`.
+    pub brightness: f32,
+    /// Multiplies the field's distance from mid-grey.
+    pub contrast: f32,
+    /// Roughly how many large blobs span the longer side.
+    pub scale: f32,
+}
+
+impl Default for Wallpaper {
+    fn default() -> Self {
+        Self {
+            source: Source::default(),
+            directory: None,
+            interval: 1800,
+            cell: 6,
+            palette: Palette::default(),
+            brightness: -0.45,
+            contrast: 0.5,
+            scale: 2.0,
+        }
+    }
+}
+
+impl Wallpaper {
+    pub fn directory(&self) -> Option<PathBuf> {
+        self.directory.as_deref().map(expand_home)
+    }
+}
+
+fn home() -> PathBuf {
+    env::var_os("HOME").map_or_default(PathBuf::from)
+}
+
+/// `path` with a leading `~/` replaced by `$HOME/`.
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(path),
     }
 }
 
@@ -88,6 +158,7 @@ pub struct Config {
     pub media: Media,
     pub notifications: Notifications,
     pub calendar: Calendar,
+    pub wallpaper: Wallpaper,
     /// `[plugins.<name>]` tables, read by `plugins::parse`.
     pub plugins: BTreeMap<String, toml::Table>,
 }
@@ -127,7 +198,45 @@ mod tests {
         assert_eq!(config.media.ignore, vec!["firefox".to_owned()]);
         assert_eq!(config.notifications.timeout, 5);
         assert!(config.plugins.is_empty());
+        assert_eq!(config.wallpaper, Wallpaper::default());
+        assert_eq!(config.wallpaper.source, Source::Blobs);
+        assert_eq!(config.wallpaper.directory, None);
+        assert_eq!(config.wallpaper.interval, 1800);
+        assert_eq!(config.wallpaper.cell, 6);
+        assert_eq!(config.wallpaper.palette, Palette::Duotone);
+        assert!((config.wallpaper.brightness + 0.45).abs() < 1e-6);
+        assert!((config.wallpaper.contrast - 0.5).abs() < 1e-6);
+        assert!((config.wallpaper.scale - 2.0).abs() < 1e-6);
         Ok(())
+    }
+
+    #[test]
+    fn wallpaper_table_is_read() -> Result<()> {
+        let config = parse(
+            r#"
+            [wallpaper]
+            source = "photos"
+            directory = "~/walls"
+            interval = 0
+            cell = 4
+            palette = "ramp"
+            "#,
+        )?;
+
+        let wallpaper = &config.wallpaper;
+        assert_eq!(wallpaper.source, Source::Photos);
+        assert_eq!(wallpaper.directory.as_deref(), Some("~/walls"));
+        assert_eq!(wallpaper.interval, 0);
+        assert_eq!(wallpaper.cell, 4);
+        assert_eq!(wallpaper.palette, Palette::Ramp);
+        let home = env::var_os("HOME").map_or_default(PathBuf::from);
+        assert_eq!(wallpaper.directory(), Some(home.join("walls")));
+        Ok(())
+    }
+
+    #[test]
+    fn bad_wallpaper_source_is_an_error() {
+        assert!(parse("[wallpaper]\nsource = \"video\"\n").is_err());
     }
 
     #[test]

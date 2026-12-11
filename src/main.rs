@@ -43,6 +43,7 @@ mod theme;
 mod toasts;
 mod upower;
 mod volume;
+mod wallpaper;
 mod window_title;
 mod workspaces;
 

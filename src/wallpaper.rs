@@ -1,0 +1,477 @@
+//! The wallpaper pipeline: a light-to-dark field over a grid of cells, tone
+//! (brightness and contrast), Bayer dithering into palette indices, and
+//! expansion into pixels. GPUI-free; `backdrop` owns the surfaces.
+
+use crate::config::Palette;
+use crate::dither;
+use crate::theme::{ACCENT, CANVAS, DITHER_RAMP};
+use image::imageops::FilterType;
+use image::{DynamicImage, RgbaImage};
+use std::path::{Path, PathBuf};
+
+/// Dithered cells as palette indices, row-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grid {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<u8>,
+}
+
+/// The colours (`0xRRGGBB`, darkest first) a wallpaper is dithered into.
+pub fn palette(palette: Palette) -> &'static [u32] {
+    const DUOTONE: [u32; 2] = [CANVAS, ACCENT];
+    match palette {
+        Palette::Duotone => &DUOTONE,
+        Palette::Ramp => &DITHER_RAMP,
+    }
+}
+
+/// Cells needed to cover `width` x `height` pixels, rounding up. A `cell_px`
+/// of 0 is treated as 1.
+pub fn grid_size(width: u32, height: u32, cell_px: u32) -> (usize, usize) {
+    let cell = cell_px.max(1);
+    (
+        width.div_ceil(cell) as usize,
+        height.div_ceil(cell) as usize,
+    )
+}
+
+/// `SplitMix64`: the seed expander and the mixer behind `seed_for`.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix(self.0)
+    }
+
+    /// Uniform in `0.0..1.0`.
+    #[allow(clippy::cast_precision_loss)] // 53 bits fit an f64 exactly
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Classic 2D gradient (Perlin) noise with a seeded permutation.
+struct Noise {
+    perm: [u8; 512],
+    gradients: [(f32, f32); 256],
+}
+
+impl Noise {
+    #[allow(clippy::cast_possible_truncation)] // values are in range by construction
+    fn new(seed: u64) -> Self {
+        let mut rng = SplitMix64(seed);
+
+        let mut gradients = [(0.0, 0.0); 256];
+        for gradient in &mut gradients {
+            let angle = rng.unit() * std::f64::consts::TAU;
+            *gradient = (angle.cos() as f32, angle.sin() as f32);
+        }
+
+        let mut shuffled: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for i in (1..256).rev() {
+            let j = (rng.next() % (i as u64 + 1)) as usize;
+            shuffled.swap(i, j);
+        }
+
+        let mut perm = [0; 512];
+        perm[..256].copy_from_slice(&shuffled);
+        perm[256..].copy_from_slice(&shuffled);
+
+        Self { perm, gradients }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn at(&self, x: f32, y: f32) -> f32 {
+        let (fx, fy) = (x.floor(), y.floor());
+        let (xi, yi) = ((fx as i64 & 255) as usize, (fy as i64 & 255) as usize);
+        let (dx, dy) = (x - fx, y - fy);
+
+        let corner = |cx: usize, cy: usize, ox: f32, oy: f32| {
+            let hash = self.perm[xi + cx + usize::from(self.perm[yi + cy])];
+            let (gx, gy) = self.gradients[usize::from(hash)];
+            gx * ox + gy * oy
+        };
+        let n00 = corner(0, 0, dx, dy);
+        let n10 = corner(1, 0, dx - 1.0, dy);
+        let n01 = corner(0, 1, dx, dy - 1.0);
+        let n11 = corner(1, 1, dx - 1.0, dy - 1.0);
+
+        let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        let (u, v) = (fade(dx), fade(dy));
+        (n00 * (1.0 - u) + n10 * u) * (1.0 - v) + (n01 * (1.0 - u) + n11 * u) * v
+    }
+
+    /// Fractal sum: each octave doubles the frequency and halves the weight.
+    fn fbm(&self, x: f32, y: f32, octaves: u32) -> f32 {
+        let (mut sum, mut amplitude, mut frequency) = (0.0, 0.5, 1.0);
+        for _ in 0..octaves {
+            sum += amplitude * self.at(x * frequency, y * frequency);
+            frequency *= 2.0;
+            amplitude *= 0.5;
+        }
+        sum
+    }
+}
+
+/// Fractal-noise "blobs" as a light-to-dark field (`0.0..=1.0`). `scale` is
+/// roughly how many large blobs span the longer side.
+#[allow(clippy::cast_precision_loss)] // grid sizes are small
+pub fn blobs(seed: u64, cols: usize, rows: usize, scale: f32) -> Vec<f32> {
+    let noise = Noise::new(seed);
+    let step = scale / cols.max(rows).max(1) as f32 * 1.6;
+
+    let mut field = Vec::with_capacity(cols * rows);
+    for y in 0..rows {
+        for x in 0..cols {
+            let value = noise.fbm(x as f32 * step, y as f32 * step, 3) * 1.6 + 0.5;
+            field.push(value.clamp(0.0, 1.0));
+        }
+    }
+    field
+}
+
+/// A photo as a light-to-dark field: cover-cropped to the grid's aspect
+/// ratio, resized to one pixel per cell, then Rec. 709 luminance.
+pub fn photo(image: &DynamicImage, cols: usize, rows: usize) -> Vec<f32> {
+    let (Ok(width), Ok(height)) = (u32::try_from(cols), u32::try_from(rows)) else {
+        return Vec::new();
+    };
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    image
+        .resize_to_fill(width, height, FilterType::Triangle)
+        .to_rgb8()
+        .pixels()
+        .map(|pixel| {
+            let [r, g, b] = pixel.0.map(f32::from);
+            (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+        })
+        .collect()
+}
+
+/// Applies brightness and contrast about mid-grey, then clamps to `0..=1`.
+pub fn tone(field: &mut [f32], brightness: f32, contrast: f32) {
+    for value in field {
+        *value = ((*value - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0);
+    }
+}
+
+/// Dithers `field` (row-major, `cols` wide) into palette indices.
+pub fn dither(field: &[f32], cols: usize, rows: usize, levels: usize) -> Grid {
+    let cells = field
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let (x, y) = (index % cols.max(1), index / cols.max(1));
+            u8::try_from(dither::level(*value, x, y, levels)).unwrap_or(u8::MAX)
+        })
+        .collect();
+    Grid { cols, rows, cells }
+}
+
+/// A frame of the Bayer dissolve: cells switch from `old` to `new` in Bayer
+/// threshold order as `step` goes from 0 to `steps`. Grids of different sizes
+/// cannot be mixed, so those give `new`.
+#[allow(clippy::cast_precision_loss)] // step counts are tiny
+pub fn dissolve(old: &Grid, new: &Grid, step: u32, steps: u32) -> Grid {
+    if old.cols != new.cols || old.rows != new.rows || steps == 0 || step >= steps {
+        return new.clone();
+    }
+
+    let progress = step as f32 / steps as f32;
+    let cells = old
+        .cells
+        .iter()
+        .zip(&new.cells)
+        .enumerate()
+        .map(|(index, (&before, &after))| {
+            let (x, y) = (index % new.cols.max(1), index / new.cols.max(1));
+            if dither::threshold(x, y) < progress {
+                after
+            } else {
+                before
+            }
+        })
+        .collect();
+    Grid {
+        cells,
+        ..new.clone()
+    }
+}
+
+/// Expands `grid` into `width` x `height` pixels of `cell_px` squares, using
+/// `palette` (`0xRRGGBB`); cells at the right and bottom edges are cropped.
+///
+/// The bytes are **BGRA**, not RGBA, because that is what GPUI's
+/// `RenderImage` expects; `RgbaImage` is only the container.
+pub fn pixels(grid: &Grid, cell_px: u32, width: u32, height: u32, palette: &[u32]) -> RgbaImage {
+    let cell = cell_px.max(1) as usize;
+    let bgra = |index: u8| {
+        let colour = palette
+            .get(usize::from(index))
+            .or(palette.last())
+            .copied()
+            .unwrap_or(0);
+        let [_, r, g, b] = colour.to_be_bytes();
+        [b, g, r, 0xff]
+    };
+
+    let mut buffer = Vec::with_capacity(width as usize * height as usize * 4);
+    let mut row = Vec::with_capacity(width as usize * 4);
+    for y in 0..height as usize {
+        // Every pixel row inside one cell row is identical.
+        if y % cell == 0 {
+            row.clear();
+            for x in 0..width as usize {
+                let index = (y / cell) * grid.cols + x / cell;
+                row.extend_from_slice(&bgra(grid.cells.get(index).copied().unwrap_or(0)));
+            }
+        }
+        buffer.extend_from_slice(&row);
+    }
+
+    RgbaImage::from_raw(width, height, buffer).unwrap_or_else(|| RgbaImage::new(width, height))
+}
+
+/// A seed for one output in one generation: stable within a run, different
+/// per output and per generation.
+pub fn seed_for(generation: u64, output: &str) -> u64 {
+    output
+        .bytes()
+        .fold(mix(generation), |state, byte| mix(state ^ u64::from(byte)))
+}
+
+/// Pictures (`png`, `jpg`, `jpeg`) directly inside `dir`, sorted by path.
+/// Any IO error gives an empty list.
+pub fn photos_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut photos: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.extension().is_some_and(|extension| {
+                    ["png", "jpg", "jpeg"]
+                        .iter()
+                        .any(|wanted| extension.eq_ignore_ascii_case(wanted))
+                })
+        })
+        .collect();
+    photos.sort();
+    photos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Source, Wallpaper};
+    use image::{ImageBuffer, Luma};
+    use std::fs;
+
+    type TestResult = color_eyre::eyre::Result<()>;
+
+    fn uniform(value: u8, cols: usize, rows: usize) -> Grid {
+        Grid {
+            cols,
+            rows,
+            cells: vec![value; cols * rows],
+        }
+    }
+
+    #[test]
+    fn grid_size_rounds_up() {
+        assert_eq!(grid_size(1920, 1080, 6), (320, 180));
+        assert_eq!(grid_size(1921, 1080, 6), (321, 180));
+        assert_eq!(grid_size(10, 10, 0), (10, 10));
+    }
+
+    #[test]
+    fn same_seed_same_field() {
+        assert_eq!(blobs(7, 64, 36, 2.0), blobs(7, 64, 36, 2.0));
+    }
+
+    #[test]
+    fn different_seed_differs() {
+        assert_ne!(blobs(7, 64, 36, 2.0), blobs(8, 64, 36, 2.0));
+    }
+
+    #[test]
+    fn blobs_stay_in_range() {
+        let field = blobs(3, 64, 36, 2.0);
+        assert_eq!(field.len(), 64 * 36);
+        assert!(field.iter().all(|value| (0.0..=1.0).contains(value)));
+    }
+
+    #[test]
+    fn tone_matches_prototype() {
+        let mut field = [0.5];
+        tone(&mut field, -0.45, 0.5);
+        assert!((field[0] - 0.05).abs() < 1e-6);
+
+        let mut field = [1.0];
+        tone(&mut field, 0.0, 0.5);
+        assert!((field[0] - 0.75).abs() < 1e-6);
+
+        let mut field = [0.0];
+        tone(&mut field, -1.0, 1.0);
+        assert!(field[0].abs() < 1e-6);
+    }
+
+    #[test]
+    fn dither_extremes() {
+        let dark = dither(&[0.0; 64], 8, 8, 6);
+        assert!(dark.cells.iter().all(|&cell| cell == 0));
+
+        let light = dither(&[1.0; 64], 8, 8, 6);
+        assert!(light.cells.iter().all(|&cell| cell == 5));
+    }
+
+    #[test]
+    fn dissolve_ends_and_half() {
+        let (old, new) = (uniform(0, 8, 8), uniform(1, 8, 8));
+        assert_eq!(dissolve(&old, &new, 0, 8), old);
+        assert_eq!(dissolve(&old, &new, 8, 8), new);
+
+        let half = dissolve(&old, &new, 4, 8);
+        assert_eq!(
+            half.cells
+                .iter()
+                .map(|&cell| usize::from(cell))
+                .sum::<usize>(),
+            32
+        );
+    }
+
+    #[test]
+    fn dissolve_of_different_sizes_is_new() {
+        let (old, new) = (uniform(0, 4, 4), uniform(1, 8, 8));
+        assert_eq!(dissolve(&old, &new, 0, 8), new);
+    }
+
+    #[test]
+    fn pixels_exact_size_and_blocks() {
+        let grid = Grid {
+            cols: 2,
+            rows: 1,
+            cells: vec![0, 1],
+        };
+        let image = pixels(&grid, 3, 5, 3, &[0x0011_2233, 0x00aa_bbcc]);
+
+        assert_eq!((image.width(), image.height()), (5, 3));
+        assert_eq!(image.get_pixel(0, 0).0, [0x33, 0x22, 0x11, 0xff]);
+        assert_eq!(image.get_pixel(2, 2).0, [0x33, 0x22, 0x11, 0xff]);
+        assert_eq!(image.get_pixel(3, 0).0, [0xcc, 0xbb, 0xaa, 0xff]);
+        assert_eq!(image.get_pixel(4, 2).0, [0xcc, 0xbb, 0xaa, 0xff]);
+    }
+
+    #[test]
+    fn seed_differs_per_output() {
+        assert_ne!(seed_for(1, "DP-1"), seed_for(1, "eDP-1"));
+        assert_ne!(seed_for(1, "DP-1"), seed_for(2, "DP-1"));
+        assert_eq!(seed_for(1, "DP-1"), seed_for(1, "DP-1"));
+    }
+
+    /// A fresh empty directory under the system temp dir.
+    fn scratch(name: &str) -> color_eyre::eyre::Result<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("bark-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn photos_in_filters_and_sorts() -> TestResult {
+        let dir = scratch("photos")?;
+        for name in ["b.JPG", "a.png", "c.txt"] {
+            fs::write(dir.join(name), b"")?;
+        }
+        fs::create_dir(dir.join("d.png"))?;
+
+        assert_eq!(photos_in(&dir), vec![dir.join("a.png"), dir.join("b.JPG")]);
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn photos_in_missing_dir_is_empty() {
+        assert_eq!(
+            photos_in(Path::new("/nonexistent/bark/photos")),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn photo_is_cover_cropped() {
+        // 4x2, black left half and white right half, onto a square 2x2 grid.
+        let image: ImageBuffer<Luma<u8>, _> =
+            ImageBuffer::from_fn(4, 2, |x, _| Luma([if x < 2 { 0 } else { 255 }]));
+        let field = photo(&DynamicImage::ImageLuma8(image), 2, 2);
+
+        assert_eq!(field.len(), 4);
+        assert!(field[0] < 0.1 && field[2] < 0.1);
+        assert!(field[1] > 0.9 && field[3] > 0.9);
+    }
+
+    /// Writes `image` as an ordinary RGBA PNG (the buffer holds BGRA).
+    fn save_preview(image: &RgbaImage, path: &Path) -> TestResult {
+        let mut rgba = image.clone();
+        for pixel in rgba.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        rgba.save(path)?;
+        println!("wrote {}", path.display());
+        Ok(())
+    }
+
+    fn render(settings: &Wallpaper, field: &mut [f32], cols: usize, rows: usize) -> RgbaImage {
+        tone(field, settings.brightness, settings.contrast);
+        let colours = palette(settings.palette);
+        let grid = dither(field, cols, rows, colours.len());
+        pixels(&grid, settings.cell, 1920, 1080, colours)
+    }
+
+    /// Renders the default look to a PNG for a human to look at:
+    /// `cargo test wallpaper::tests::preview_png -- --ignored`. Set
+    /// `BARK_PREVIEW_PHOTO` to a picture to see the photo source too.
+    #[test]
+    #[ignore = "writes preview images to the temp dir"]
+    fn preview_png() -> TestResult {
+        let settings = Wallpaper::default();
+        let (cols, rows) = grid_size(1920, 1080, settings.cell);
+
+        let mut field = blobs(9005, cols, rows, settings.scale);
+        let image = render(&settings, &mut field, cols, rows);
+        save_preview(
+            &image,
+            &std::env::temp_dir().join("bark-wallpaper-preview.png"),
+        )?;
+
+        if let Some(path) = std::env::var_os("BARK_PREVIEW_PHOTO") {
+            let settings = Wallpaper {
+                source: Source::Photos,
+                ..settings
+            };
+            let mut field = photo(&image::open(path)?, cols, rows);
+            let image = render(&settings, &mut field, cols, rows);
+            save_preview(
+                &image,
+                &std::env::temp_dir().join("bark-wallpaper-preview-photo.png"),
+            )?;
+        }
+        Ok(())
+    }
+}

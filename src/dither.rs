@@ -18,6 +18,11 @@ const BAYER8: [[u8; 8]; 8] = [
     [63, 31, 55, 23, 61, 29, 53, 21],
 ];
 
+/// The Bayer threshold at cell (`x`, `y`), strictly between 0 and 1.
+pub fn threshold(x: usize, y: usize) -> f32 {
+    (f32::from(BAYER8[y % 8][x % 8]) + 0.5) / 64.0
+}
+
 /// Picks a palette level (`0..levels`) for `value` at cell (`x`, `y`).
 ///
 /// `value` is clamped to `0.0..=1.0`. Between two neighbouring levels, the
@@ -38,9 +43,8 @@ pub fn level(value: f32, x: usize, y: usize, levels: usize) -> usize {
     let top = levels - 1;
     let scaled = value.clamp(0.0, 1.0) * top as f32;
     let lower = scaled.floor();
-    let threshold = (f32::from(BAYER8[y % 8][x % 8]) + 0.5) / 64.0;
 
-    let level = lower as usize + usize::from(scaled - lower > threshold);
+    let level = lower as usize + usize::from(scaled - lower > threshold(x, y));
     level.min(top)
 }
 

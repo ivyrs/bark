@@ -8,7 +8,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
-  outputs = { nixpkgs, rust-overlay, ... }:
+  outputs = { self, nixpkgs, rust-overlay, ... }:
     let
       lib = nixpkgs.lib;
       systems = builtins.filter
@@ -17,6 +17,10 @@
       forAllSystems = lib.genAttrs systems;
     in
     {
+      homeManagerModules.default = import ./nix/home-manager.nix {
+        packageFor = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      };
+
       packages = forAllSystems (
         system:
         let
@@ -33,12 +37,16 @@
         {
           default = rustPlatform.buildRustPackage {
             pname = "bark";
+            meta.mainProgram = "bark";
             version = "0.1.0";
 
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = with pkgs; [ pkg-config ];
+            # The clock and calendar tests read named time zones.
+            nativeCheckInputs = [ pkgs.tzdata ];
+            preCheck = "export TZDIR=${pkgs.tzdata}/share/zoneinfo";
             buildInputs = with pkgs; [
               wayland
               libxkbcommon

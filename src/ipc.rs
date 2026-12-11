@@ -14,10 +14,12 @@ pub enum Command {
     Dnd,
     Reload,
     ControlCentre,
+    WallpaperNext,
 }
 
 impl Command {
-    pub const USAGE: &str = "usage: bark msg <dismiss|dismiss-all|dnd|reload|control-centre>";
+    pub const USAGE: &str =
+        "usage: bark msg <dismiss|dismiss-all|dnd|reload|control-centre|wallpaper-next>";
 
     pub fn parse(arg: &str) -> Option<Self> {
         match arg {
@@ -26,6 +28,7 @@ impl Command {
             "dnd" => Some(Self::Dnd),
             "reload" => Some(Self::Reload),
             "control-centre" => Some(Self::ControlCentre),
+            "wallpaper-next" => Some(Self::WallpaperNext),
             _ => None,
         }
     }
@@ -37,6 +40,7 @@ impl Command {
             Self::Dnd => "ToggleDnd",
             Self::Reload => "Reload",
             Self::ControlCentre => "ToggleControlCentre",
+            Self::WallpaperNext => "NextWallpaper",
         }
     }
 }
@@ -75,6 +79,10 @@ impl Server {
 
     fn toggle_control_centre(&self) -> fdo::Result<()> {
         self.run(Command::ControlCentre)
+    }
+
+    fn next_wallpaper(&self) -> fdo::Result<()> {
+        self.run(Command::WallpaperNext)
     }
 
     async fn reload(&self) -> fdo::Result<()> {
@@ -136,5 +144,13 @@ mod tests {
             Some(Command::ControlCentre)
         );
         assert_eq!(Command::parse("launch"), None);
+    }
+
+    #[test]
+    fn wallpaper_next_parses() {
+        assert_eq!(
+            Command::parse("wallpaper-next"),
+            Some(Command::WallpaperNext)
+        );
     }
 }

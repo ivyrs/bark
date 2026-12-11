@@ -26,6 +26,11 @@ abstractions.
   for the panel (logind backlight, swayidle unit, logout/suspend/power).
 - `src/theme.rs`: palette (Solai Dusk dark), font and bar metrics as constants.
 - `src/dither.rs`: ordered (Bayer) dithering and the dithered meter element.
+- `src/wallpaper.rs`: the wallpaper pipeline (noise or photo field, tone,
+  Bayer dither, dissolve frames, pixels; GPUI-free).
+- `src/backdrop.rs`: one background layer-shell surface per display showing
+  the wallpaper rendered at its physical size, the shared `WallpaperState`
+  (generation and change timer) and the dissolve between wallpapers.
 - `src/icon.rs`: pixel-art icons drawn on the dithering grid (16x16 box).
 - `src/clock.rs`: clock view and its timer task.
 - `src/battery.rs`: battery view.

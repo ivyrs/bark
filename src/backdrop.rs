@@ -3,7 +3,7 @@
 
 use crate::config::{Source, Wallpaper};
 use crate::theme::CANVAS;
-use crate::wallpaper::{self, Grid};
+use crate::wallpaper::{self, Grid, Motion};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, Global, ImageSource,
     IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, Size, Styled, StyledImage,
@@ -455,11 +455,14 @@ fn generate(
         .and_then(|field| match field {
             Ok(field) => Some(field),
             Err(why) => {
-                eprintln!("wallpaper: {why}; using blobs instead");
+                eprintln!("wallpaper: {why}; using flow lines instead");
                 None
             }
         });
-    let mut field = photos.unwrap_or_else(|| wallpaper::blobs(seed, cols, rows, settings.scale));
+    let mut field = photos.unwrap_or_else(|| match settings.source {
+        Source::Blobs => wallpaper::blobs(seed, cols, rows, settings.scale, Motion::STILL),
+        _ => wallpaper::flow(seed, cols, rows, settings.scale, Motion::STILL),
+    });
 
     wallpaper::tone(&mut field, settings.brightness, settings.contrast);
     let colours = wallpaper::palette(settings.palette);
@@ -494,8 +497,8 @@ mod tests {
         let (grid, image) = generate(&settings, Some("DP-1"), 1, 100, 50, 1.0);
 
         assert_eq!((image.width(), image.height()), (100, 50));
-        assert_eq!((grid.cols, grid.rows), (17, 9));
-        assert_eq!(grid.cells.len(), 17 * 9);
+        assert_eq!((grid.cols, grid.rows), (25, 13));
+        assert_eq!(grid.cells.len(), 25 * 13);
     }
 
     #[test]
@@ -509,8 +512,8 @@ mod tests {
     }
 
     #[test]
-    fn photos_without_pictures_fall_back_to_blobs() {
-        let blobs = Wallpaper::default();
+    fn photos_without_pictures_fall_back_to_flow() {
+        let flow = Wallpaper::default();
         let photos = Wallpaper {
             source: Source::Photos,
             directory: Some("/nonexistent/bark/photos".to_owned()),
@@ -520,7 +523,7 @@ mod tests {
         assert!(photo_field(&photos, 1, 10, 10).is_err());
         assert_eq!(
             generate(&photos, None, 1, 100, 50, 1.0).0,
-            generate(&blobs, None, 1, 100, 50, 1.0).0
+            generate(&flow, None, 1, 100, 50, 1.0).0
         );
     }
 }

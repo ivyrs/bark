@@ -110,29 +110,95 @@ impl Noise {
     }
 
     /// Fractal sum: each octave doubles the frequency and halves the weight.
-    fn fbm(&self, x: f32, y: f32, octaves: u32) -> f32 {
+    /// Cell `(x, y)` is sampled at `k` noise units per cell, and octave `i` is
+    /// moved `1 + i * morph` times as far as `motion`'s offset, so the octaves
+    /// slide at different speeds and the shapes change as well as travel.
+    fn fbm(&self, x: f32, y: f32, k: f32, octaves: u32, motion: Motion) -> f32 {
         let (mut sum, mut amplitude, mut frequency) = (0.0, 0.5, 1.0);
+        let mut reach = 1.0;
         for _ in 0..octaves {
-            sum += amplitude * self.at(x * frequency, y * frequency);
+            let (ox, oy) = (x + motion.dx * reach, y + motion.dy * reach);
+            sum += amplitude * self.at(ox * k * frequency, oy * k * frequency);
             frequency *= 2.0;
             amplitude *= 0.5;
+            reach += motion.morph;
         }
         sum
     }
 }
 
+/// How far the noise domain has moved, in cells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion {
+    pub dx: f32,
+    pub dy: f32,
+    /// How much further each octave moves than the one before, as a fraction
+    /// of the offset.
+    pub morph: f32,
+}
+
+impl Motion {
+    /// No movement: the static field.
+    pub const STILL: Self = Self {
+        dx: 0.0,
+        dy: 0.0,
+        morph: 0.0,
+    };
+
+    /// Where `minutes` of drift at `drift` cells a minute has got to: along x,
+    /// and a little along y.
+    pub fn at(minutes: f32, drift: f32, morph: f32) -> Self {
+        let dx = minutes * drift;
+        Self {
+            dx,
+            dy: 0.35 * dx,
+            morph,
+        }
+    }
+}
+
+/// Noise units per cell: `scale` is roughly how many large features span the
+/// longer side.
+#[allow(clippy::cast_precision_loss)] // grid sizes are small
+fn noise_step(scale: f32, cols: usize, rows: usize) -> f32 {
+    scale / cols.max(rows).max(1) as f32 * 1.6
+}
+
 /// Fractal-noise "blobs" as a light-to-dark field (`0.0..=1.0`). `scale` is
 /// roughly how many large blobs span the longer side.
 #[allow(clippy::cast_precision_loss)] // grid sizes are small
-pub fn blobs(seed: u64, cols: usize, rows: usize, scale: f32) -> Vec<f32> {
+pub fn blobs(seed: u64, cols: usize, rows: usize, scale: f32, motion: Motion) -> Vec<f32> {
     let noise = Noise::new(seed);
-    let step = scale / cols.max(rows).max(1) as f32 * 1.6;
+    let step = noise_step(scale, cols, rows);
 
     let mut field = Vec::with_capacity(cols * rows);
     for y in 0..rows {
         for x in 0..cols {
-            let value = noise.fbm(x as f32 * step, y as f32 * step, 3) * 1.6 + 0.5;
+            let value = noise.fbm(x as f32, y as f32, step, 3, motion) * 1.6 + 0.5;
             field.push(value.clamp(0.0, 1.0));
+        }
+    }
+    field
+}
+
+/// Flow lines as a light-to-dark field (`0.0..=1.0`): a sine ridge pattern
+/// bent by a warping noise and faded by a second, fixed one. `scale` is
+/// roughly how many large features span the longer side.
+#[allow(clippy::cast_precision_loss)] // grid sizes are small
+pub fn flow(seed: u64, cols: usize, rows: usize, scale: f32, motion: Motion) -> Vec<f32> {
+    let warp = Noise::new(seed);
+    // The fade noise never drifts.
+    let fade = Noise::new(seed.wrapping_add(99));
+    let step = noise_step(scale, cols, rows);
+
+    let mut field = Vec::with_capacity(cols * rows);
+    for y in 0..rows {
+        for x in 0..cols {
+            let (xs, ys) = (x as f32, y as f32);
+            let bend = warp.fbm(xs, ys, step * 0.6, 4, motion) * 6.0;
+            let strength = 0.6 + 0.4 * (fade.fbm(xs, ys, step, 2, Motion::STILL) * 4.0).tanh();
+            let ridge = ((3.0 * xs * step + bend) * 1.2 * std::f32::consts::PI).sin();
+            field.push((0.5 + 0.5 * ridge * strength).clamp(0.0, 1.0));
         }
     }
     field
@@ -320,17 +386,111 @@ mod tests {
 
     #[test]
     fn same_seed_same_field() {
-        assert_eq!(blobs(7, 64, 36, 2.0), blobs(7, 64, 36, 2.0));
+        assert_eq!(
+            blobs(7, 64, 36, 2.0, Motion::STILL),
+            blobs(7, 64, 36, 2.0, Motion::STILL)
+        );
+    }
+
+    #[test]
+    fn motion_still_matches_static() {
+        // Sampled from `blobs(9005, 64, 36, 2.0)` before it took a `Motion`.
+        let expected = [
+            (0, 0.5),
+            (1, 0.439_480_75),
+            (63, 0.557_409_35),
+            (64, 0.584_596_3),
+            (500, 0.307_607_1),
+            (777, 0.817_392),
+            (1000, 0.898_647_6),
+            (1500, 0.283_948_6),
+            (2000, 0.414_916_04),
+            (2303, 0.579_246_6),
+        ];
+        let field = blobs(9005, 64, 36, 2.0, Motion::STILL);
+        for (index, value) in expected {
+            assert_eq!(field[index], value, "cell {index}");
+        }
+    }
+
+    #[test]
+    fn flow_stays_in_range_and_is_deterministic() {
+        let field = flow(3, 64, 36, 3.0, Motion::STILL);
+        assert_eq!(field.len(), 64 * 36);
+        assert!(field.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert_eq!(field, flow(3, 64, 36, 3.0, Motion::STILL));
+        assert_ne!(field, flow(4, 64, 36, 3.0, Motion::STILL));
+        // Not flat: the lines span most of the range.
+        assert!(field.iter().any(|&value| value < 0.2));
+        assert!(field.iter().any(|&value| value > 0.8));
+    }
+
+    #[test]
+    fn motion_at_moves_along_a_shallow_slope() {
+        let motion = Motion::at(2.0, 30.0, 0.3);
+        assert!((motion.dx - 60.0).abs() < 1e-4);
+        assert!((motion.dy - 21.0).abs() < 1e-4);
+        assert!((motion.morph - 0.3).abs() < 1e-6);
+        assert_eq!(Motion::at(0.0, 30.0, 0.3).dx, 0.0);
+    }
+
+    #[test]
+    fn drift_changes_the_field() {
+        let moved = Motion::at(1.0, 30.0, 0.3);
+        assert_ne!(
+            blobs(9005, 64, 36, 3.0, Motion::STILL),
+            blobs(9005, 64, 36, 3.0, moved)
+        );
+        assert_ne!(
+            flow(9005, 64, 36, 3.0, Motion::STILL),
+            flow(9005, 64, 36, 3.0, moved)
+        );
+    }
+
+    #[test]
+    fn drift_is_continuous() {
+        let (before, after) = (
+            Motion::at(0.0, 30.0, 0.3),
+            Motion::at(1.0 / 360.0, 30.0, 0.3),
+        );
+        let settings = Wallpaper::default();
+        let grid = |mut field: Vec<f32>| {
+            tone(&mut field, settings.brightness, settings.contrast);
+            dither(&field, 64, 36, palette(settings.palette).len())
+        };
+
+        for (name, a, b) in [
+            (
+                "blobs",
+                blobs(9005, 64, 36, 3.0, before),
+                blobs(9005, 64, 36, 3.0, after),
+            ),
+            (
+                "flow",
+                flow(9005, 64, 36, 3.0, before),
+                flow(9005, 64, 36, 3.0, after),
+            ),
+        ] {
+            let (a, b) = (grid(a), grid(b));
+            let changed = a.cells.iter().zip(&b.cells).filter(|(x, y)| x != y).count();
+            assert!(
+                changed * 20 <= a.cells.len(),
+                "{name}: {changed} cells changed"
+            );
+        }
     }
 
     #[test]
     fn different_seed_differs() {
-        assert_ne!(blobs(7, 64, 36, 2.0), blobs(8, 64, 36, 2.0));
+        assert_ne!(
+            blobs(7, 64, 36, 2.0, Motion::STILL),
+            blobs(8, 64, 36, 2.0, Motion::STILL)
+        );
     }
 
     #[test]
     fn blobs_stay_in_range() {
-        let field = blobs(3, 64, 36, 2.0);
+        let field = blobs(3, 64, 36, 2.0, Motion::STILL);
         assert_eq!(field.len(), 64 * 36);
         assert!(field.iter().all(|value| (0.0..=1.0).contains(value)));
     }
@@ -537,7 +697,10 @@ mod tests {
         let settings = Wallpaper::default();
         let (cols, rows) = grid_size(1920, 1080, settings.cell);
 
-        let mut field = blobs(9005, cols, rows, settings.scale);
+        let mut field = match settings.source {
+            Source::Flow => flow(9005, cols, rows, settings.scale, Motion::STILL),
+            _ => blobs(9005, cols, rows, settings.scale, Motion::STILL),
+        };
         let image = render(&settings, &mut field, cols, rows);
         save_preview(
             &image,

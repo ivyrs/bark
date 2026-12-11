@@ -68,12 +68,15 @@ path = "~/.local/share/calendars"   # vdirsyncer storage (the default)
 hide = ["routines"]                 # calendars to leave out
 
 [wallpaper]
-source = "blobs"             # "blobs", "photos" (needs directory) or "none"
+source = "flow"              # "flow", "blobs", "photos" (needs directory) or "none"
 directory = "~/Pictures"     # where "photos" looks (unset by default)
 interval = 1800              # seconds between new wallpapers; 0 means never
-cell = 6                     # size of a dither cell, in logical pixels
+cell = 4                     # size of a dither cell, in logical pixels
 palette = "duotone"          # "duotone" (canvas and accent) or "ramp"
 brightness = -0.45           # added after contrast, -1.0 to 1.0
 contrast = 0.5               # 1.0 leaves the picture as it is
-scale = 2.0                  # about how many large blobs span the longer side
+scale = 3.0                  # about how many large features span the longer side
+drift = 30.0                 # cells a minute the picture drifts; 0 keeps it still (0 to 600)
+steps = 6                    # new frames a second while drifting (1 to 30)
+morph = 0.3                  # how much the shapes change as they drift (0 to 2)
 ```

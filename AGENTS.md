@@ -48,6 +48,11 @@ abstractions.
 - `src/window_title.rs`: active window title for a bar's output.
 - `src/keyboard.rs`: current keyboard layout label.
 - `src/outputs.rs`: matches GPUI displays to niri outputs by connector name.
+- `src/plugins/`: optional features behind cargo features, one folder per
+  plugin (`example` shows the shape). `mod.rs` holds config parsing
+  (`[plugins.<name>]`) and one function per hook; a plugin touches nothing
+  else. Add a hook only when a plugin needs it. Nix: `services.bark.plugins`
+  builds Bark with the matching features.
 - `src/compositors/niri.rs`: niri IPC and workspace data.
 
 Keep compositor modules free of GPUI concerns. UI modules may consume

@@ -18,9 +18,23 @@ in
 
     package = mkOption {
       type = types.package;
-      default = packageFor pkgs;
-      defaultText = lib.literalMD "The Bark package from this flake for the host platform.";
-      description = "The Bark package to install and run.";
+      default = packageFor pkgs cfg.plugins;
+      defaultText = lib.literalMD "The Bark package from this flake, built with `services.bark.plugins`.";
+      description = ''
+        The Bark package to install and run. Setting this yourself bypasses
+        `services.bark.plugins`: the package must already include the plugins
+        you want.
+      '';
+    };
+
+    plugins = mkOption {
+      type = types.listOf (types.enum [ "example" ]);
+      default = [ ];
+      example = [ "example" ];
+      description = ''
+        Optional plugins to compile into Bark. Each one is a cargo feature,
+        so changing this rebuilds Bark. Ignored when `package` is set.
+      '';
     };
 
     settings = mkOption {

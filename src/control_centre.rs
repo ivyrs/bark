@@ -5,6 +5,7 @@ use crate::brightness::{self, Backlight};
 use crate::icon::{self, Icon};
 use crate::mpris::{self, Control, Playing};
 use crate::niri_state::{self, NiriState};
+use crate::plugins;
 use crate::session::{self, Arm, SessionAction};
 use crate::theme::{
     ACCENT, BORDER, CANVAS, DANGER, EMPHASIS, HAIRLINE, MONO_FONT, MUTED, PANEL, RAISED, SANS_FONT,
@@ -468,18 +469,22 @@ impl Panel {
                             };
                             let status =
                                 self.status(&device.path, device.connected, switching, "Connected");
-                            list_row(
-                                device.name.clone(),
-                                None,
-                                status,
-                                device.connected,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if this.pending.as_ref() != Some(&device.path) {
-                                        this.switch_device(device.clone(), cx);
-                                    }
-                                }),
-                            )
+                            let extras = plugins::bluetooth_device(&device, cx);
+                            div()
+                                .child(list_row(
+                                    device.name.clone(),
+                                    None,
+                                    status,
+                                    device.connected,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.pending.as_ref() != Some(&device.path) {
+                                            this.switch_device(device.clone(), cx);
+                                        }
+                                    }),
+                                ))
+                                .children(extras)
+                                .into_any_element()
                         })
                         .collect(),
                 }

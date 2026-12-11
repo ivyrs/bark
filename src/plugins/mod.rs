@@ -2,8 +2,9 @@
 //! cargo feature of the same name. This file holds their config and, later,
 //! one function per hook.
 
+use crate::bluez;
 use color_eyre::eyre::Result;
-use gpui::Global;
+use gpui::{AnyElement, App, Global};
 use std::collections::BTreeMap;
 
 #[cfg(feature = "example")]
@@ -56,6 +57,20 @@ pub fn parse(tables: &BTreeMap<String, toml::Table>) -> Result<(Settings, Vec<St
         .cloned()
         .collect();
     Ok((settings, unknown))
+}
+
+/// What every compiled-in plugin adds under a Bluetooth device's row, in
+/// plugin order.
+// Without plugin features nothing reads the arguments or adds to the list.
+#[cfg_attr(
+    not(feature = "example"),
+    expect(unused_variables, unused_mut, clippy::missing_const_for_fn)
+)]
+pub fn bluetooth_device(device: &bluez::Device, cx: &mut App) -> Vec<AnyElement> {
+    let mut elements = Vec::new();
+    #[cfg(feature = "example")]
+    elements.extend(example::bluetooth_device(device, cx));
+    elements
 }
 
 #[cfg(test)]

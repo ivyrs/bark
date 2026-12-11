@@ -15,6 +15,7 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+mod backdrop;
 mod battery;
 mod bluetooth;
 mod bluez;
@@ -226,6 +227,8 @@ fn open_bar(display: DisplayId, output: Option<String>, cx: &mut App) {
     let toasts = bars.toasts.clone();
     let edge = cx.global::<Settings>().0.bar.edge;
 
+    backdrop::open(display, output.clone(), cx);
+
     let window = cx.open_window(bar_options(display, edge), |_, cx| {
         cx.new(|cx| Bar::new(state, toasts, output, cx))
     });
@@ -411,6 +414,7 @@ fn start(cx: &mut App) {
         windows: HashMap::new(),
     });
 
+    backdrop::init(cx);
     listen(cx);
 
     let displays = cx.displays();
@@ -422,7 +426,10 @@ fn start(cx: &mut App) {
                 open_bars(vec![display], cx);
             }
         }
-        DisplayEvent::Removed(id) => close_bar(id, cx),
+        DisplayEvent::Removed(id) => {
+            close_bar(id, cx);
+            backdrop::close(id, cx);
+        }
         _ => {}
     })
     .detach();

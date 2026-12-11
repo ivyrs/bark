@@ -1,0 +1,338 @@
+//! The wallpaper: one background layer-shell surface per display, showing a
+//! dithered image rendered at the display's physical size.
+
+use crate::config::{Source, Wallpaper};
+use crate::theme::CANVAS;
+use crate::wallpaper::{self, Grid};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, Global, ImageSource,
+    IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, Size, Styled, StyledImage,
+    Window, WindowBounds, WindowKind, WindowOptions, div, img,
+    layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+    point, px, rgb,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Which wallpaper is current. Every backdrop renders its own output's
+/// version of this generation.
+pub struct WallpaperState {
+    pub generation: u64,
+}
+
+/// Every open backdrop, keyed by the display it covers. `None` marks one
+/// whose window is still opening.
+pub struct Backdrops {
+    state: Entity<WallpaperState>,
+    windows: HashMap<DisplayId, Option<AnyWindowHandle>>,
+}
+
+impl Global for Backdrops {}
+
+/// Creates the shared state; its first generation comes from the clock, so
+/// each run starts with a different wallpaper.
+pub fn init(cx: &mut App) {
+    let generation = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let state = cx.new(|_| WallpaperState { generation });
+    cx.set_global(Backdrops {
+        state,
+        windows: HashMap::new(),
+    });
+}
+
+/// Physical pixels covered by a `viewport` of logical pixels at `scale`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped at 0; screens are small
+fn physical_size(viewport: Size<Pixels>, scale: f32) -> (u32, u32) {
+    let to_physical = |logical: Pixels| (f32::from(logical) * scale).round().max(0.0) as u32;
+    (to_physical(viewport.width), to_physical(viewport.height))
+}
+
+/// A cell of `cell` logical pixels, in physical pixels. Never zero.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // cells are small and positive
+#[allow(clippy::cast_precision_loss)]
+fn cell_px(cell: u32, scale: f32) -> u32 {
+    ((cell as f32 * scale).round() as u32).max(1)
+}
+
+fn options(display: DisplayId) -> WindowOptions {
+    WindowOptions {
+        titlebar: None,
+        // A size of 0 lets the compositor stretch the surface between the
+        // anchors, which here are all four edges.
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: Size::new(px(0.), px(0.)),
+        })),
+        display_id: Some(display),
+        app_id: Some("rs.ivy.bark".to_owned()),
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: "bark-wallpaper".to_owned(),
+            layer: Layer::Background,
+            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            // gpui passes this straight to `set_exclusive_zone`. -1 asks the
+            // compositor to ignore other surfaces' zones, so the backdrop
+            // spans the whole output instead of shrinking below the bar.
+            exclusive_zone: Some(px(-1.)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Opens the backdrop on `display`, unless the wallpaper is turned off.
+pub fn open(display: DisplayId, output: Option<String>, cx: &mut App) {
+    if cx.global::<crate::Settings>().0.wallpaper.source == Source::None {
+        return;
+    }
+    let backdrops = cx.global_mut::<Backdrops>();
+    if backdrops.windows.contains_key(&display) {
+        return;
+    }
+    backdrops.windows.insert(display, None);
+    let state = backdrops.state.clone();
+
+    let window = cx.open_window(options(display), |_, cx| {
+        cx.new(|cx| Backdrop::new(state, output, cx))
+    });
+
+    cx.spawn(async move |cx| match window.await {
+        Ok(handle) => cx.update(|cx| {
+            let handle = AnyWindowHandle::from(handle);
+            match cx.global_mut::<Backdrops>().windows.get_mut(&display) {
+                Some(slot) => *slot = Some(handle),
+                // The display went away while the window was opening.
+                None => crate::remove_window(handle, cx),
+            }
+        }),
+        Err(error) => cx.update(|cx| {
+            eprintln!("couldn't open a wallpaper on display {display:?}: {error:#}");
+            cx.global_mut::<Backdrops>().windows.remove(&display);
+        }),
+    })
+    .detach();
+}
+
+/// Closes the backdrop on `display`, if there is one.
+pub fn close(display: DisplayId, cx: &mut App) {
+    if let Some(Some(handle)) = cx.global_mut::<Backdrops>().windows.remove(&display) {
+        crate::remove_window(handle, cx);
+    }
+}
+
+/// What an image was rendered for: physical width, height and generation.
+type Key = (u32, u32, u64);
+
+struct Backdrop {
+    output: Option<String>,
+    state: Entity<WallpaperState>,
+    /// The dithered cells behind `image`, kept for transitions.
+    grid: Option<Grid>,
+    image: Option<Arc<RenderImage>>,
+    /// What `image` shows.
+    rendered: Option<Key>,
+    /// What is being rendered now.
+    pending: Option<Key>,
+}
+
+impl Backdrop {
+    fn new(state: Entity<WallpaperState>, output: Option<String>, cx: &mut Context<Self>) -> Self {
+        // A new generation re-renders.
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+
+        Self {
+            output,
+            state,
+            grid: None,
+            image: None,
+            rendered: None,
+            pending: None,
+        }
+    }
+
+    /// Starts rendering `key` on the background executor.
+    fn render_in_background(
+        &mut self,
+        key: Key,
+        scale: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending = Some(key);
+
+        let settings = cx.global::<crate::Settings>().0.wallpaper.clone();
+        let output = self.output.clone();
+        let (width, height, generation) = key;
+        let task = cx.background_spawn(async move {
+            let (grid, image) = generate(
+                &settings,
+                output.as_deref(),
+                generation,
+                width,
+                height,
+                scale,
+            );
+            (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let (grid, image) = task.await;
+            // An error means the window is gone: nothing to show.
+            this.update_in(cx, |this, window, cx| {
+                // A newer request replaced this one while it rendered.
+                if this.pending != Some(key) {
+                    return;
+                }
+                this.pending = None;
+                this.rendered = Some(key);
+                this.grid = Some(grid);
+                if let Some(old) = this.image.replace(image) {
+                    // Still on screen until the next frame; gpui defers the
+                    // drop until the atlas no longer needs it.
+                    window.drop_image(old).ok();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for Backdrop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = window.scale_factor();
+        let (width, height) = physical_size(window.viewport_size(), scale);
+        let key = (width, height, self.state.read(cx).generation);
+
+        // The surface has no size until the compositor configures it.
+        let wanted = width > 0 && height > 0;
+        if wanted && self.rendered != Some(key) && self.pending != Some(key) {
+            self.render_in_background(key, scale, window, cx);
+        }
+
+        // The image has the window's physical size, and `RenderImage` is
+        // laid out at scale 1.0, so stretching it over the window's logical
+        // size maps one image pixel to one device pixel.
+        div()
+            .size_full()
+            .bg(rgb(CANVAS))
+            .children(self.image.clone().map(|image| {
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Fill)
+            }))
+    }
+}
+
+/// The field for a photo picked by `seed` from the configured directory.
+fn photo_field(
+    settings: &Wallpaper,
+    seed: u64,
+    cols: usize,
+    rows: usize,
+) -> Result<Vec<f32>, String> {
+    let directory = settings
+        .directory()
+        .ok_or("no directory is set for the photos source")?;
+    let photos = wallpaper::photos_in(&directory);
+    let count = u64::try_from(photos.len()).unwrap_or(u64::MAX);
+    let path = usize::try_from(seed % count.max(1))
+        .ok()
+        .and_then(|index| photos.get(index))
+        .ok_or_else(|| format!("no pictures in {}", directory.display()))?;
+
+    let picture = image::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(wallpaper::photo(&picture, cols, rows))
+}
+
+/// Renders one wallpaper: the dithered cells and their pixels (BGRA).
+fn generate(
+    settings: &Wallpaper,
+    output: Option<&str>,
+    generation: u64,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> (Grid, image::RgbaImage) {
+    let cell = cell_px(settings.cell, scale);
+    let (cols, rows) = wallpaper::grid_size(width, height, cell);
+    let seed = wallpaper::seed_for(generation, output.unwrap_or(""));
+
+    let photos = (settings.source == Source::Photos)
+        .then(|| photo_field(settings, seed, cols, rows))
+        .and_then(|field| match field {
+            Ok(field) => Some(field),
+            Err(why) => {
+                eprintln!("wallpaper: {why}; using blobs instead");
+                None
+            }
+        });
+    let mut field = photos.unwrap_or_else(|| wallpaper::blobs(seed, cols, rows, settings.scale));
+
+    wallpaper::tone(&mut field, settings.brightness, settings.contrast);
+    let colours = wallpaper::palette(settings.palette);
+    let grid = wallpaper::dither(&field, cols, rows, colours.len());
+    let image = wallpaper::pixels(&grid, cell, width, height, colours);
+    (grid, image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    #[test]
+    fn physical_size_rounds() {
+        assert_eq!(physical_size(size(px(1920.), px(1080.)), 1.0), (1920, 1080));
+        assert_eq!(physical_size(size(px(1536.), px(864.)), 1.25), (1920, 1080));
+        assert_eq!(physical_size(size(px(1280.4), px(720.)), 1.5), (1921, 1080));
+    }
+
+    #[test]
+    fn cell_px_rounds_and_floors_at_one() {
+        assert_eq!(cell_px(6, 1.0), 6);
+        assert_eq!(cell_px(6, 1.25), 8);
+        assert_eq!(cell_px(6, 2.0), 12);
+        assert_eq!(cell_px(0, 1.0), 1);
+    }
+
+    #[test]
+    fn generate_fills_the_requested_size() {
+        let settings = Wallpaper::default();
+        let (grid, image) = generate(&settings, Some("DP-1"), 1, 100, 50, 1.0);
+
+        assert_eq!((image.width(), image.height()), (100, 50));
+        assert_eq!((grid.cols, grid.rows), (17, 9));
+        assert_eq!(grid.cells.len(), 17 * 9);
+    }
+
+    #[test]
+    fn generate_differs_per_output_and_generation() {
+        let settings = Wallpaper::default();
+        let render = |output, generation| generate(&settings, output, generation, 200, 100, 1.0).0;
+
+        assert_eq!(render(Some("DP-1"), 1), render(Some("DP-1"), 1));
+        assert_ne!(render(Some("DP-1"), 1), render(Some("eDP-1"), 1));
+        assert_ne!(render(Some("DP-1"), 1), render(Some("DP-1"), 2));
+    }
+
+    #[test]
+    fn photos_without_pictures_fall_back_to_blobs() {
+        let blobs = Wallpaper::default();
+        let photos = Wallpaper {
+            source: Source::Photos,
+            directory: Some("/nonexistent/bark/photos".to_owned()),
+            ..Wallpaper::default()
+        };
+
+        assert!(photo_field(&photos, 1, 10, 10).is_err());
+        assert_eq!(
+            generate(&photos, None, 1, 100, 50, 1.0).0,
+            generate(&blobs, None, 1, 100, 50, 1.0).0
+        );
+    }
+}

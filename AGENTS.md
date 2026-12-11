@@ -93,4 +93,3 @@ newly compiled binary. Keep that guard in `main()`.
 - Avoid unrelated cleanup and speculative features.
 - Preserve module boundaries unless a concrete responsibility requires a new
   one.
-- Do not commit, amend, push, or create pull requests unless explicitly asked.

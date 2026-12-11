@@ -115,7 +115,7 @@ pub struct Wallpaper {
     pub brightness: f32,
     /// Multiplies the field's distance from mid-grey.
     pub contrast: f32,
-    /// Roughly how many large blobs span the longer side.
+    /// Roughly how many large features span the longer side.
     pub scale: f32,
     /// Cells per minute the generated wallpaper drifts; 0 keeps it still.
     pub drift: f32,
@@ -193,8 +193,11 @@ pub fn parse(text: &str) -> Result<Config> {
     config.wallpaper.interval = config.wallpaper.interval.min(MAX_INTERVAL);
     config.wallpaper.cell = config.wallpaper.cell.clamp(1, MAX_CELL);
     config.wallpaper.steps = config.wallpaper.steps.clamp(1, MAX_STEPS);
-    config.wallpaper.morph = config.wallpaper.morph.clamp(0.0, MAX_MORPH);
-    config.wallpaper.drift = config.wallpaper.drift.clamp(0.0, MAX_DRIFT);
+    // `clamp` passes NaN through, and infinity is no better a setting.
+    let default = Wallpaper::default();
+    let finite_or = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+    config.wallpaper.morph = finite_or(config.wallpaper.morph, default.morph).clamp(0.0, MAX_MORPH);
+    config.wallpaper.drift = finite_or(config.wallpaper.drift, default.drift).clamp(0.0, MAX_DRIFT);
     Ok(config)
 }
 
@@ -274,6 +277,15 @@ mod tests {
         assert!(parse("[wallpaper]\ndrift = -3.0\n")?.wallpaper.drift.abs() < 1e-6);
         assert!((parse("[wallpaper]\ndrift = 9999.0\n")?.wallpaper.drift - 600.0).abs() < 1e-6);
         assert!((parse("[wallpaper]\ndrift = 12.5\n")?.wallpaper.drift - 12.5).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_drift_and_morph_ignore_non_finite_values() -> Result<()> {
+        let config = parse("[wallpaper]\ndrift = nan\nmorph = nan\n")?;
+        assert_eq!(config.wallpaper, Wallpaper::default());
+        let config = parse("[wallpaper]\ndrift = inf\nmorph = -inf\n")?;
+        assert_eq!(config.wallpaper, Wallpaper::default());
         Ok(())
     }
 

@@ -13,11 +13,30 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Frames in a dissolve between two wallpapers, and the time between them.
 const TRANSITION_STEPS: u32 = 8;
 const TRANSITION_FRAME: Duration = Duration::from_millis(125);
+
+/// A drifting wallpaper's clock wraps after this long, so the noise
+/// coordinates stay small enough for `f32` to keep its precision.
+const DRIFT_WRAP: Duration = Duration::from_hours(6);
+
+/// Time between drift frames at `steps` a second.
+fn step_interval(steps: u32) -> Duration {
+    Duration::from_millis(u64::from(1000 / steps.max(1)))
+}
+
+/// Minutes of drift after `elapsed` on a wallpaper, wrapping at `DRIFT_WRAP`.
+fn drift_minutes(elapsed: Duration) -> f32 {
+    Duration::new(
+        elapsed.as_secs() % DRIFT_WRAP.as_secs(),
+        elapsed.subsec_nanos(),
+    )
+    .as_secs_f32()
+        / 60.0
+}
 
 /// Which wallpaper is current. Every backdrop renders its own output's
 /// version of this generation.
@@ -215,6 +234,9 @@ struct Backdrop {
     rendering: Option<(Key, Task<()>)>,
     /// The dissolve in progress. Dropping it cancels it.
     transition: Option<Task<()>>,
+    /// The loop that moves the wallpaper on screen, if it drifts. Dropping
+    /// it cancels it; `show` does, and the end of the dissolve starts it.
+    drift: Option<Task<()>>,
 }
 
 impl Backdrop {
@@ -230,7 +252,16 @@ impl Backdrop {
             rendered: None,
             rendering: None,
             transition: None,
+            drift: None,
         }
+    }
+
+    /// Whether a render for something other than what is on screen is
+    /// running or waiting to be shown.
+    fn render_in_flight(&self) -> bool {
+        self.rendering
+            .as_ref()
+            .is_some_and(|(key, _)| self.rendered != Some(*key))
     }
 
     /// Starts rendering `key` on the background executor, replacing (and so
@@ -255,6 +286,7 @@ impl Backdrop {
                     width,
                     height,
                     scale,
+                    Motion::STILL,
                 );
                 (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
             }
@@ -293,14 +325,84 @@ impl Backdrop {
             .filter(|old| same_size && (old.cols, old.rows) == (grid.cols, grid.rows));
 
         self.rendered = Some(key);
-        // Whatever was dissolving is superseded; its frame stays up until
-        // the first new one.
+        // Whatever was dissolving or drifting is superseded; its frame stays
+        // up until the first new one.
         self.transition = None;
+        self.drift = None;
 
-        match old {
-            Some(old) => self.dissolve(old, grid, image, settings, scale, key, window, cx),
-            None => self.set_frame(grid, image, window, cx),
+        if let Some(old) = old {
+            self.dissolve(old, grid, image, settings, scale, key, window, cx);
+        } else {
+            self.set_frame(grid, image, window, cx);
+            self.start_drift(key, settings, scale, window, cx);
         }
+    }
+
+    /// Starts moving the wallpaper on screen (rendered for `key`), replacing
+    /// any loop already running. Photos and `drift = 0` stay still.
+    ///
+    /// The loop never queues frames: a step is skipped while a new render is
+    /// in flight, and the next one waits for the previous frame.
+    fn start_drift(
+        &mut self,
+        key: Key,
+        settings: &Wallpaper,
+        scale: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drift = None;
+        if !matches!(settings.source, Source::Blobs | Source::Flow) || settings.drift <= 0.0 {
+            return;
+        }
+
+        let settings = settings.clone();
+        let output = self.output.clone();
+        let interval = step_interval(settings.steps);
+        let (width, height, _, generation) = key;
+        // The wallpaper on screen is minute 0.
+        let started = Instant::now();
+
+        self.drift = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(interval).await;
+            loop {
+                let begun = Instant::now();
+                let motion = Motion::at(
+                    drift_minutes(started.elapsed()),
+                    settings.drift,
+                    settings.morph,
+                );
+                let frame = cx.background_executor().spawn({
+                    let (settings, output) = (settings.clone(), output.clone());
+                    async move {
+                        let (grid, image) = generate(
+                            &settings,
+                            output.as_deref(),
+                            generation,
+                            width,
+                            height,
+                            scale,
+                            motion,
+                        );
+                        (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+                    }
+                });
+                let (grid, image) = frame.await;
+                let shown = this.update_in(cx, |this, window, cx| {
+                    // Not while a new wallpaper is on its way: it will start
+                    // from what is on screen.
+                    if this.rendered == Some(key) && !this.render_in_flight() {
+                        this.set_frame(grid, image, window, cx);
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(interval.saturating_sub(begun.elapsed()))
+                    .await;
+            }
+        }));
     }
 
     /// Puts `image` (showing `grid`) on screen and drops the image it
@@ -338,6 +440,7 @@ impl Backdrop {
         let colours = wallpaper::palette(settings.palette);
         let cell = cell_px(settings.cell, scale);
         let (width, height, ..) = key;
+        let settings = settings.clone();
 
         self.transition = Some(cx.spawn_in(window, async move |this, cx| {
             let frames = cx
@@ -373,6 +476,7 @@ impl Backdrop {
             cx.background_executor().timer(TRANSITION_FRAME).await;
             this.update_in(cx, |this, window, cx| {
                 this.set_frame(new, image, window, cx);
+                this.start_drift(key, &settings, scale, window, cx);
             })
             .ok();
         }));
@@ -445,6 +549,7 @@ fn generate(
     width: u32,
     height: u32,
     scale: f32,
+    motion: Motion,
 ) -> (Grid, image::RgbaImage) {
     let cell = cell_px(settings.cell, scale);
     let (cols, rows) = wallpaper::grid_size(width, height, cell);
@@ -460,8 +565,8 @@ fn generate(
             }
         });
     let mut field = photos.unwrap_or_else(|| match settings.source {
-        Source::Blobs => wallpaper::blobs(seed, cols, rows, settings.scale, Motion::STILL),
-        _ => wallpaper::flow(seed, cols, rows, settings.scale, Motion::STILL),
+        Source::Blobs => wallpaper::blobs(seed, cols, rows, settings.scale, motion),
+        _ => wallpaper::flow(seed, cols, rows, settings.scale, motion),
     });
 
     wallpaper::tone(&mut field, settings.brightness, settings.contrast);
@@ -492,9 +597,24 @@ mod tests {
     }
 
     #[test]
+    fn step_interval_matches_steps() {
+        assert_eq!(step_interval(6), Duration::from_millis(166));
+        assert_eq!(step_interval(1), Duration::from_millis(1000));
+        assert_eq!(step_interval(0), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn drift_minutes_wraps_at_six_hours() {
+        assert!(drift_minutes(Duration::ZERO).abs() < 1e-6);
+        assert!((drift_minutes(Duration::from_secs(90)) - 1.5).abs() < 1e-6);
+        let wrapped = Duration::from_mins(6 * 60 + 1);
+        assert!((drift_minutes(wrapped) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn generate_fills_the_requested_size() {
         let settings = Wallpaper::default();
-        let (grid, image) = generate(&settings, Some("DP-1"), 1, 100, 50, 1.0);
+        let (grid, image) = generate(&settings, Some("DP-1"), 1, 100, 50, 1.0, Motion::STILL);
 
         assert_eq!((image.width(), image.height()), (100, 50));
         assert_eq!((grid.cols, grid.rows), (25, 13));
@@ -504,7 +624,9 @@ mod tests {
     #[test]
     fn generate_differs_per_output_and_generation() {
         let settings = Wallpaper::default();
-        let render = |output, generation| generate(&settings, output, generation, 200, 100, 1.0).0;
+        let render = |output, generation| {
+            generate(&settings, output, generation, 200, 100, 1.0, Motion::STILL).0
+        };
 
         assert_eq!(render(Some("DP-1"), 1), render(Some("DP-1"), 1));
         assert_ne!(render(Some("DP-1"), 1), render(Some("eDP-1"), 1));
@@ -522,8 +644,8 @@ mod tests {
 
         assert!(photo_field(&photos, 1, 10, 10).is_err());
         assert_eq!(
-            generate(&photos, None, 1, 100, 50, 1.0).0,
-            generate(&flow, None, 1, 100, 50, 1.0).0
+            generate(&photos, None, 1, 100, 50, 1.0, Motion::STILL).0,
+            generate(&flow, None, 1, 100, 50, 1.0, Motion::STILL).0
         );
     }
 }

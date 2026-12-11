@@ -28,6 +28,17 @@ fn step_interval(steps: u32) -> Duration {
     Duration::from_millis(u64::from(1000 / steps.max(1)))
 }
 
+/// How long until the next drift step, `elapsed` after the loop started.
+/// Steps fall on multiples of `interval`, so a step that ran late makes the
+/// next one wait for its boundary instead of following straight away.
+fn until_next_step(elapsed: Duration, interval: Duration) -> Duration {
+    let interval = interval.max(Duration::from_millis(1));
+    let late = elapsed.as_nanos() % interval.as_nanos();
+    interval.saturating_sub(Duration::from_nanos(
+        u64::try_from(late).unwrap_or_default(),
+    ))
+}
+
 /// Minutes of drift after `elapsed` on a wallpaper, wrapping at `DRIFT_WRAP`.
 fn drift_minutes(elapsed: Duration) -> f32 {
     Duration::new(
@@ -256,6 +267,12 @@ impl Backdrop {
         }
     }
 
+    /// Whether a drift frame for `key` may be rendered and shown: what is on
+    /// screen is `key`'s wallpaper and no other render is under way.
+    fn can_drift(&self, key: Key) -> bool {
+        self.rendered == Some(key) && !self.render_in_flight()
+    }
+
     /// Whether a render for something other than what is on screen is
     /// running or waiting to be shown.
     fn render_in_flight(&self) -> bool {
@@ -279,7 +296,7 @@ impl Backdrop {
         let task = cx.background_spawn({
             let settings = settings.clone();
             async move {
-                let (grid, image) = generate(
+                render_frame(
                     &settings,
                     output.as_deref(),
                     generation,
@@ -287,8 +304,7 @@ impl Backdrop {
                     height,
                     scale,
                     Motion::STILL,
-                );
-                (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+                )
             }
         });
 
@@ -364,43 +380,50 @@ impl Backdrop {
         let started = Instant::now();
 
         self.drift = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(interval).await;
             loop {
-                let begun = Instant::now();
+                cx.background_executor()
+                    .timer(until_next_step(started.elapsed(), interval))
+                    .await;
+                // Not while a new wallpaper is on its way: it will start from
+                // what is on screen.
+                let Ok(idle) = this.update_in(cx, |this, _, _| this.can_drift(key)) else {
+                    return;
+                };
+                if !idle {
+                    continue;
+                }
+
                 let motion = Motion::at(
                     drift_minutes(started.elapsed()),
                     settings.drift,
                     settings.morph,
                 );
-                let frame = cx.background_executor().spawn({
-                    let (settings, output) = (settings.clone(), output.clone());
-                    async move {
-                        let (grid, image) = generate(
-                            &settings,
-                            output.as_deref(),
-                            generation,
-                            width,
-                            height,
-                            scale,
-                            motion,
-                        );
-                        (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
-                    }
-                });
-                let (grid, image) = frame.await;
+                let (grid, image) = cx
+                    .background_executor()
+                    .spawn({
+                        let (settings, output) = (settings.clone(), output.clone());
+                        async move {
+                            render_frame(
+                                &settings,
+                                output.as_deref(),
+                                generation,
+                                width,
+                                height,
+                                scale,
+                                motion,
+                            )
+                        }
+                    })
+                    .await;
                 let shown = this.update_in(cx, |this, window, cx| {
-                    // Not while a new wallpaper is on its way: it will start
-                    // from what is on screen.
-                    if this.rendered == Some(key) && !this.render_in_flight() {
+                    // A render may have started while this frame was made.
+                    if this.can_drift(key) {
                         this.set_frame(grid, image, window, cx);
                     }
                 });
                 if shown.is_err() {
                     return;
                 }
-                cx.background_executor()
-                    .timer(interval.saturating_sub(begun.elapsed()))
-                    .await;
             }
         }));
     }
@@ -541,6 +564,20 @@ fn photo_field(
     Ok(wallpaper::photo(&picture, cols, rows))
 }
 
+/// `generate`, with the pixels ready for gpui.
+fn render_frame(
+    settings: &Wallpaper,
+    output: Option<&str>,
+    generation: u64,
+    width: u32,
+    height: u32,
+    scale: f32,
+    motion: Motion,
+) -> (Grid, Arc<RenderImage>) {
+    let (grid, image) = generate(settings, output, generation, width, height, scale, motion);
+    (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+}
+
 /// Renders one wallpaper: the dithered cells and their pixels (BGRA).
 fn generate(
     settings: &Wallpaper,
@@ -601,6 +638,20 @@ mod tests {
         assert_eq!(step_interval(6), Duration::from_millis(166));
         assert_eq!(step_interval(1), Duration::from_millis(1000));
         assert_eq!(step_interval(0), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn late_steps_wait_for_the_next_boundary() {
+        let interval = Duration::from_millis(100);
+        let wait = |ms| until_next_step(Duration::from_millis(ms), interval);
+
+        assert_eq!(wait(0), Duration::from_millis(100));
+        assert_eq!(wait(30), Duration::from_millis(70));
+        // A step that ran 50 ms late still lands on the 200 ms boundary.
+        assert_eq!(wait(150), Duration::from_millis(50));
+        // One that missed a whole step skips it.
+        assert_eq!(wait(250), Duration::from_millis(50));
+        assert_eq!(wait(300), Duration::from_millis(100));
     }
 
     #[test]

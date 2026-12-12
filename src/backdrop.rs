@@ -3,7 +3,7 @@
 
 use crate::config::{Source, Wallpaper};
 use crate::theme::CANVAS;
-use crate::wallpaper::{self, Grid};
+use crate::wallpaper::{self, Grid, Motion};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, DisplayId, Entity, Global, ImageSource,
     IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, Size, Styled, StyledImage,
@@ -13,11 +13,41 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Frames in a dissolve between two wallpapers, and the time between them.
 const TRANSITION_STEPS: u32 = 8;
 const TRANSITION_FRAME: Duration = Duration::from_millis(125);
+
+/// A drifting wallpaper's clock wraps after this long, so the noise
+/// coordinates stay small enough for `f32` to keep its precision.
+const DRIFT_WRAP: Duration = Duration::from_hours(6);
+
+/// Time between drift frames at `steps` a second.
+fn step_interval(steps: u32) -> Duration {
+    Duration::from_millis(u64::from(1000 / steps.max(1)))
+}
+
+/// How long until the next drift step, `elapsed` after the loop started.
+/// Steps fall on multiples of `interval`, so a step that ran late makes the
+/// next one wait for its boundary instead of following straight away.
+fn until_next_step(elapsed: Duration, interval: Duration) -> Duration {
+    let interval = interval.max(Duration::from_millis(1));
+    let late = elapsed.as_nanos() % interval.as_nanos();
+    interval.saturating_sub(Duration::from_nanos(
+        u64::try_from(late).unwrap_or_default(),
+    ))
+}
+
+/// Minutes of drift after `elapsed` on a wallpaper, wrapping at `DRIFT_WRAP`.
+fn drift_minutes(elapsed: Duration) -> f32 {
+    Duration::new(
+        elapsed.as_secs() % DRIFT_WRAP.as_secs(),
+        elapsed.subsec_nanos(),
+    )
+    .as_secs_f32()
+        / 60.0
+}
 
 /// Which wallpaper is current. Every backdrop renders its own output's
 /// version of this generation.
@@ -215,6 +245,9 @@ struct Backdrop {
     rendering: Option<(Key, Task<()>)>,
     /// The dissolve in progress. Dropping it cancels it.
     transition: Option<Task<()>>,
+    /// The loop that moves the wallpaper on screen, if it drifts. Dropping
+    /// it cancels it; `show` does, and the end of the dissolve starts it.
+    drift: Option<Task<()>>,
 }
 
 impl Backdrop {
@@ -230,7 +263,22 @@ impl Backdrop {
             rendered: None,
             rendering: None,
             transition: None,
+            drift: None,
         }
+    }
+
+    /// Whether a drift frame for `key` may be rendered and shown: what is on
+    /// screen is `key`'s wallpaper and no other render is under way.
+    fn can_drift(&self, key: Key) -> bool {
+        self.rendered == Some(key) && !self.render_in_flight()
+    }
+
+    /// Whether a render for something other than what is on screen is
+    /// running or waiting to be shown.
+    fn render_in_flight(&self) -> bool {
+        self.rendering
+            .as_ref()
+            .is_some_and(|(key, _)| self.rendered != Some(*key))
     }
 
     /// Starts rendering `key` on the background executor, replacing (and so
@@ -248,15 +296,15 @@ impl Backdrop {
         let task = cx.background_spawn({
             let settings = settings.clone();
             async move {
-                let (grid, image) = generate(
+                render_frame(
                     &settings,
                     output.as_deref(),
                     generation,
                     width,
                     height,
                     scale,
-                );
-                (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+                    Motion::STILL,
+                )
             }
         });
 
@@ -293,14 +341,91 @@ impl Backdrop {
             .filter(|old| same_size && (old.cols, old.rows) == (grid.cols, grid.rows));
 
         self.rendered = Some(key);
-        // Whatever was dissolving is superseded; its frame stays up until
-        // the first new one.
+        // Whatever was dissolving or drifting is superseded; its frame stays
+        // up until the first new one.
         self.transition = None;
+        self.drift = None;
 
-        match old {
-            Some(old) => self.dissolve(old, grid, image, settings, scale, key, window, cx),
-            None => self.set_frame(grid, image, window, cx),
+        if let Some(old) = old {
+            self.dissolve(old, grid, image, settings, scale, key, window, cx);
+        } else {
+            self.set_frame(grid, image, window, cx);
+            self.start_drift(key, settings, scale, window, cx);
         }
+    }
+
+    /// Starts moving the wallpaper on screen (rendered for `key`), replacing
+    /// any loop already running. Photos and `drift = 0` stay still.
+    ///
+    /// The loop never queues frames: a step is skipped while a new render is
+    /// in flight, and the next one waits for the previous frame.
+    fn start_drift(
+        &mut self,
+        key: Key,
+        settings: &Wallpaper,
+        scale: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drift = None;
+        if !matches!(settings.source, Source::Blobs | Source::Flow) || settings.drift <= 0.0 {
+            return;
+        }
+
+        let settings = settings.clone();
+        let output = self.output.clone();
+        let interval = step_interval(settings.steps);
+        let (width, height, _, generation) = key;
+        // The wallpaper on screen is minute 0.
+        let started = Instant::now();
+
+        self.drift = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(until_next_step(started.elapsed(), interval))
+                    .await;
+                // Not while a new wallpaper is on its way: it will start from
+                // what is on screen.
+                let Ok(idle) = this.update_in(cx, |this, _, _| this.can_drift(key)) else {
+                    return;
+                };
+                if !idle {
+                    continue;
+                }
+
+                let motion = Motion::at(
+                    drift_minutes(started.elapsed()),
+                    settings.drift,
+                    settings.morph,
+                );
+                let (grid, image) = cx
+                    .background_executor()
+                    .spawn({
+                        let (settings, output) = (settings.clone(), output.clone());
+                        async move {
+                            render_frame(
+                                &settings,
+                                output.as_deref(),
+                                generation,
+                                width,
+                                height,
+                                scale,
+                                motion,
+                            )
+                        }
+                    })
+                    .await;
+                let shown = this.update_in(cx, |this, window, cx| {
+                    // A render may have started while this frame was made.
+                    if this.can_drift(key) {
+                        this.set_frame(grid, image, window, cx);
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Puts `image` (showing `grid`) on screen and drops the image it
@@ -338,6 +463,7 @@ impl Backdrop {
         let colours = wallpaper::palette(settings.palette);
         let cell = cell_px(settings.cell, scale);
         let (width, height, ..) = key;
+        let settings = settings.clone();
 
         self.transition = Some(cx.spawn_in(window, async move |this, cx| {
             let frames = cx
@@ -373,6 +499,7 @@ impl Backdrop {
             cx.background_executor().timer(TRANSITION_FRAME).await;
             this.update_in(cx, |this, window, cx| {
                 this.set_frame(new, image, window, cx);
+                this.start_drift(key, &settings, scale, window, cx);
             })
             .ok();
         }));
@@ -437,6 +564,20 @@ fn photo_field(
     Ok(wallpaper::photo(&picture, cols, rows))
 }
 
+/// `generate`, with the pixels ready for gpui.
+fn render_frame(
+    settings: &Wallpaper,
+    output: Option<&str>,
+    generation: u64,
+    width: u32,
+    height: u32,
+    scale: f32,
+    motion: Motion,
+) -> (Grid, Arc<RenderImage>) {
+    let (grid, image) = generate(settings, output, generation, width, height, scale, motion);
+    (grid, Arc::new(RenderImage::new([image::Frame::new(image)])))
+}
+
 /// Renders one wallpaper: the dithered cells and their pixels (BGRA).
 fn generate(
     settings: &Wallpaper,
@@ -445,6 +586,7 @@ fn generate(
     width: u32,
     height: u32,
     scale: f32,
+    motion: Motion,
 ) -> (Grid, image::RgbaImage) {
     let cell = cell_px(settings.cell, scale);
     let (cols, rows) = wallpaper::grid_size(width, height, cell);
@@ -455,11 +597,14 @@ fn generate(
         .and_then(|field| match field {
             Ok(field) => Some(field),
             Err(why) => {
-                eprintln!("wallpaper: {why}; using blobs instead");
+                eprintln!("wallpaper: {why}; using flow lines instead");
                 None
             }
         });
-    let mut field = photos.unwrap_or_else(|| wallpaper::blobs(seed, cols, rows, settings.scale));
+    let mut field = photos.unwrap_or_else(|| match settings.source {
+        Source::Blobs => wallpaper::blobs(seed, cols, rows, settings.scale, motion),
+        _ => wallpaper::flow(seed, cols, rows, settings.scale, motion),
+    });
 
     wallpaper::tone(&mut field, settings.brightness, settings.contrast);
     let colours = wallpaper::palette(settings.palette);
@@ -489,19 +634,50 @@ mod tests {
     }
 
     #[test]
+    fn step_interval_matches_steps() {
+        assert_eq!(step_interval(6), Duration::from_millis(166));
+        assert_eq!(step_interval(1), Duration::from_millis(1000));
+        assert_eq!(step_interval(0), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn late_steps_wait_for_the_next_boundary() {
+        let interval = Duration::from_millis(100);
+        let wait = |ms| until_next_step(Duration::from_millis(ms), interval);
+
+        assert_eq!(wait(0), Duration::from_millis(100));
+        assert_eq!(wait(30), Duration::from_millis(70));
+        // A step that ran 50 ms late still lands on the 200 ms boundary.
+        assert_eq!(wait(150), Duration::from_millis(50));
+        // One that missed a whole step skips it.
+        assert_eq!(wait(250), Duration::from_millis(50));
+        assert_eq!(wait(300), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn drift_minutes_wraps_at_six_hours() {
+        assert!(drift_minutes(Duration::ZERO).abs() < 1e-6);
+        assert!((drift_minutes(Duration::from_secs(90)) - 1.5).abs() < 1e-6);
+        let wrapped = Duration::from_mins(6 * 60 + 1);
+        assert!((drift_minutes(wrapped) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn generate_fills_the_requested_size() {
         let settings = Wallpaper::default();
-        let (grid, image) = generate(&settings, Some("DP-1"), 1, 100, 50, 1.0);
+        let (grid, image) = generate(&settings, Some("DP-1"), 1, 100, 50, 1.0, Motion::STILL);
 
         assert_eq!((image.width(), image.height()), (100, 50));
-        assert_eq!((grid.cols, grid.rows), (17, 9));
-        assert_eq!(grid.cells.len(), 17 * 9);
+        assert_eq!((grid.cols, grid.rows), (25, 13));
+        assert_eq!(grid.cells.len(), 25 * 13);
     }
 
     #[test]
     fn generate_differs_per_output_and_generation() {
         let settings = Wallpaper::default();
-        let render = |output, generation| generate(&settings, output, generation, 200, 100, 1.0).0;
+        let render = |output, generation| {
+            generate(&settings, output, generation, 200, 100, 1.0, Motion::STILL).0
+        };
 
         assert_eq!(render(Some("DP-1"), 1), render(Some("DP-1"), 1));
         assert_ne!(render(Some("DP-1"), 1), render(Some("eDP-1"), 1));
@@ -509,8 +685,8 @@ mod tests {
     }
 
     #[test]
-    fn photos_without_pictures_fall_back_to_blobs() {
-        let blobs = Wallpaper::default();
+    fn photos_without_pictures_fall_back_to_flow() {
+        let flow = Wallpaper::default();
         let photos = Wallpaper {
             source: Source::Photos,
             directory: Some("/nonexistent/bark/photos".to_owned()),
@@ -519,8 +695,8 @@ mod tests {
 
         assert!(photo_field(&photos, 1, 10, 10).is_err());
         assert_eq!(
-            generate(&photos, None, 1, 100, 50, 1.0).0,
-            generate(&blobs, None, 1, 100, 50, 1.0).0
+            generate(&photos, None, 1, 100, 50, 1.0, Motion::STILL).0,
+            generate(&flow, None, 1, 100, 50, 1.0, Motion::STILL).0
         );
     }
 }

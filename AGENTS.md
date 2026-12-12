@@ -30,7 +30,8 @@ abstractions.
   Bayer dither, dissolve frames, pixels; GPUI-free).
 - `src/backdrop.rs`: one background layer-shell surface per display showing
   the wallpaper rendered at its physical size, the shared `WallpaperState`
-  (generation and change timer) and the dissolve between wallpapers.
+  (generation and change timer), the dissolve between wallpapers and the
+  drift loop that moves generated ones.
 - `src/icon.rs`: pixel-art icons drawn on the dithering grid (16x16 box).
 - `src/clock.rs`: clock view and its timer task.
 - `src/battery.rs`: battery view.

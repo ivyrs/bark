@@ -80,8 +80,10 @@ impl Calendar {
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     /// Generated fractal-noise clouds.
-    #[default]
     Blobs,
+    /// Generated flow lines.
+    #[default]
+    Flow,
     /// A random picture from `directory`.
     Photos,
     /// No wallpaper.
@@ -113,8 +115,14 @@ pub struct Wallpaper {
     pub brightness: f32,
     /// Multiplies the field's distance from mid-grey.
     pub contrast: f32,
-    /// Roughly how many large blobs span the longer side.
+    /// Roughly how many large features span the longer side.
     pub scale: f32,
+    /// Cells per minute the generated wallpaper drifts; 0 keeps it still.
+    pub drift: f32,
+    /// Frames a second while drifting.
+    pub steps: u32,
+    /// How much the noise octaves drift apart, so shapes change as they move.
+    pub morph: f32,
 }
 
 impl Default for Wallpaper {
@@ -123,11 +131,14 @@ impl Default for Wallpaper {
             source: Source::default(),
             directory: None,
             interval: 1800,
-            cell: 6,
+            cell: 4,
             palette: Palette::default(),
             brightness: -0.45,
             contrast: 0.5,
-            scale: 2.0,
+            scale: 3.0,
+            drift: 30.0,
+            steps: 6,
+            morph: 0.3,
         }
     }
 }
@@ -170,10 +181,23 @@ const MAX_INTERVAL: u64 = 365 * 24 * 60 * 60;
 /// Largest wallpaper cell, in logical pixels.
 const MAX_CELL: u32 = 256;
 
+/// Most frames a second a drifting wallpaper renders.
+const MAX_STEPS: u32 = 30;
+
+/// Largest `morph`, and fastest `drift` in cells a minute.
+const MAX_MORPH: f32 = 2.0;
+const MAX_DRIFT: f32 = 600.0;
+
 pub fn parse(text: &str) -> Result<Config> {
     let mut config: Config = toml::from_str(text)?;
     config.wallpaper.interval = config.wallpaper.interval.min(MAX_INTERVAL);
     config.wallpaper.cell = config.wallpaper.cell.clamp(1, MAX_CELL);
+    config.wallpaper.steps = config.wallpaper.steps.clamp(1, MAX_STEPS);
+    // `clamp` passes NaN through, and infinity is no better a setting.
+    let default = Wallpaper::default();
+    let finite_or = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+    config.wallpaper.morph = finite_or(config.wallpaper.morph, default.morph).clamp(0.0, MAX_MORPH);
+    config.wallpaper.drift = finite_or(config.wallpaper.drift, default.drift).clamp(0.0, MAX_DRIFT);
     Ok(config)
 }
 
@@ -209,14 +233,59 @@ mod tests {
         assert_eq!(config.notifications.timeout, 5);
         assert!(config.plugins.is_empty());
         assert_eq!(config.wallpaper, Wallpaper::default());
-        assert_eq!(config.wallpaper.source, Source::Blobs);
+        assert_eq!(config.wallpaper.source, Source::Flow);
         assert_eq!(config.wallpaper.directory, None);
         assert_eq!(config.wallpaper.interval, 1800);
-        assert_eq!(config.wallpaper.cell, 6);
+        assert_eq!(config.wallpaper.cell, 4);
         assert_eq!(config.wallpaper.palette, Palette::Duotone);
         assert!((config.wallpaper.brightness + 0.45).abs() < 1e-6);
         assert!((config.wallpaper.contrast - 0.5).abs() < 1e-6);
-        assert!((config.wallpaper.scale - 2.0).abs() < 1e-6);
+        assert!((config.wallpaper.scale - 3.0).abs() < 1e-6);
+        assert!((config.wallpaper.drift - 30.0).abs() < 1e-6);
+        assert_eq!(config.wallpaper.steps, 6);
+        assert!((config.wallpaper.morph - 0.3).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn flow_source_parses() -> Result<()> {
+        let config = parse("[wallpaper]\nsource = \"flow\"\n")?;
+        assert_eq!(config.wallpaper.source, Source::Flow);
+        let config = parse("[wallpaper]\nsource = \"blobs\"\n")?;
+        assert_eq!(config.wallpaper.source, Source::Blobs);
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_steps_are_clamped() -> Result<()> {
+        assert_eq!(parse("[wallpaper]\nsteps = 0\n")?.wallpaper.steps, 1);
+        assert_eq!(parse("[wallpaper]\nsteps = 99\n")?.wallpaper.steps, 30);
+        assert_eq!(parse("[wallpaper]\nsteps = 12\n")?.wallpaper.steps, 12);
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_morph_is_clamped() -> Result<()> {
+        assert!((parse("[wallpaper]\nmorph = 5.0\n")?.wallpaper.morph - 2.0).abs() < 1e-6);
+        assert!(parse("[wallpaper]\nmorph = -1.0\n")?.wallpaper.morph.abs() < 1e-6);
+        assert!((parse("[wallpaper]\nmorph = 0.5\n")?.wallpaper.morph - 0.5).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_drift_is_clamped() -> Result<()> {
+        assert!(parse("[wallpaper]\ndrift = -3.0\n")?.wallpaper.drift.abs() < 1e-6);
+        assert!((parse("[wallpaper]\ndrift = 9999.0\n")?.wallpaper.drift - 600.0).abs() < 1e-6);
+        assert!((parse("[wallpaper]\ndrift = 12.5\n")?.wallpaper.drift - 12.5).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_drift_and_morph_ignore_non_finite_values() -> Result<()> {
+        let config = parse("[wallpaper]\ndrift = nan\nmorph = nan\n")?;
+        assert_eq!(config.wallpaper, Wallpaper::default());
+        let config = parse("[wallpaper]\ndrift = inf\nmorph = -inf\n")?;
+        assert_eq!(config.wallpaper, Wallpaper::default());
         Ok(())
     }
 

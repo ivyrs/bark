@@ -4,11 +4,11 @@
 use color_eyre::eyre::{Result, eyre};
 use futures::channel::mpsc::UnboundedSender;
 use futures::executor::block_on;
-use pulseaudio::Client;
 use pulseaudio::protocol::{
-    self, AuthParams, AuthReply, Command, Props, SetClientNameReply, SubscriptionEventFacility,
-    SubscriptionMask,
+    self, AuthParams, AuthReply, Command, Props, PulseError, SetClientNameReply,
+    SubscriptionEventFacility, SubscriptionMask,
 };
+use pulseaudio::{Client, ClientError};
 use std::ffi::CString;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
@@ -51,7 +51,13 @@ fn current(client: &Client) -> Result<Option<Volume>> {
             return Ok(None);
         };
 
-        let sink = client.sink_info_by_name(name).await?;
+        let sink = match client.sink_info_by_name(name).await {
+            Ok(sink) => sink,
+            // The default can name a sink that doesn't exist (yet): at login,
+            // before the session manager has set up the devices.
+            Err(ClientError::ServerError(PulseError::NoEntity)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         Ok(Some(Volume {
             percent: percent(sink.cvolume.channels()),
             muted: sink.muted,

@@ -5,6 +5,10 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
 use std::thread;
+use std::time::Duration;
+
+/// How long to wait before reconnecting to the sound server.
+const RETRY: Duration = Duration::from_secs(3);
 
 /// The icon for a volume level.
 pub fn volume_icon(volume: Level) -> Icon {
@@ -37,10 +41,27 @@ impl VolumeState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (sender, mut receiver) = mpsc::unbounded();
 
-        // The subscription socket blocks, so it gets its own thread.
+        // The subscription socket blocks, so it gets its own thread. The
+        // server may not be up yet at login, and restarting it drops the
+        // connection, so keep reconnecting until the view is gone.
         thread::spawn(move || {
-            if let Err(error) = pulse::watch_volume(&sender) {
-                eprintln!("volume updates stopped: {error}");
+            let mut last_error = String::new();
+            loop {
+                let result = pulse::watch_volume(&sender);
+                if sender.is_closed() {
+                    return;
+                }
+                if let Err(error) = result {
+                    let error = error.to_string();
+                    if error != last_error {
+                        eprintln!("volume updates stopped, retrying: {error}");
+                        last_error = error;
+                    }
+                }
+                if sender.unbounded_send(None).is_err() {
+                    return;
+                }
+                thread::sleep(RETRY);
             }
         });
 

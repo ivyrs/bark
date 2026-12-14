@@ -1,9 +1,8 @@
 //! Connected bluetooth devices from `BlueZ`.
 
 use color_eyre::eyre::{Result, eyre};
-use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
-use futures::stream;
+use futures::{FutureExt, StreamExt, stream};
 use std::collections::HashMap;
 use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
 use zbus::message::Type;
@@ -178,20 +177,20 @@ fn connected(objects: &ManagedObjects) -> Vec<String> {
     names
 }
 
-/// Sends the connected devices now and after every change `BlueZ` announces.
-pub async fn watch_bluetooth(sender: &UnboundedSender<Bluetooth>) -> Result<()> {
-    let connection = Connection::system().await?;
-    let manager = ObjectManagerProxy::builder(&connection)
-        .destination(SERVICE)
-        .path("/")
-        .build()
-        .await?;
-
-    let properties = MatchRule::builder()
+fn watch_rules() -> Result<Vec<MatchRule<'static>>> {
+    let device_properties = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(SERVICE)
         .interface("org.freedesktop.DBus.Properties")
         .member("PropertiesChanged")
+        .arg(0, DEVICE)
+        .build()?;
+    let adapter_properties = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(SERVICE)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .arg(0, ADAPTER)
         .build()?;
     let objects = MatchRule::builder()
         .msg_type(Type::Signal)
@@ -199,22 +198,57 @@ pub async fn watch_bluetooth(sender: &UnboundedSender<Bluetooth>) -> Result<()> 
         .interface("org.freedesktop.DBus.ObjectManager")
         .build()?;
 
-    let properties = MessageStream::for_match_rule(properties, &connection, None).await?;
-    let objects = MessageStream::for_match_rule(objects, &connection, None).await?;
-    let mut changes = stream::select(properties, objects);
+    Ok(vec![device_properties, adapter_properties, objects])
+}
+
+/// Waits for a signal and drains any others already queued.
+/// Returns `Some(true)` if the stream closed while draining, `None` if it was already closed.
+async fn next_batch<S: StreamExt + Unpin>(stream: &mut S) -> Option<bool> {
+    stream.next().await?;
+    let mut closed = false;
+    while let Some(item) = stream.next().now_or_never() {
+        if item.is_none() {
+            closed = true;
+            break;
+        }
+    }
+    Some(closed)
+}
+
+/// Sends the connected devices now and after every change `BlueZ` announces.
+pub async fn watch_bluetooth(sender: &UnboundedSender<Bluetooth>) -> Result<()> {
+    // Keep signal streams and method calls on separate connections so a burst
+    // filling the stream queue cannot stall the socket reader and deadlock
+    // replies to `get_managed_objects()`.
+    let signals = Connection::system().await?;
+    let queries = Connection::system().await?;
+    let manager = ObjectManagerProxy::builder(&queries)
+        .destination(SERVICE)
+        .path("/")
+        .build()
+        .await?;
+
+    let rules = watch_rules()?;
+    let mut streams = Vec::with_capacity(rules.len());
+    for rule in rules {
+        streams.push(MessageStream::for_match_rule(rule, &signals, None).await?);
+    }
+    let mut changes = stream::select_all(streams);
 
     let mut last = state(&manager.get_managed_objects().await?);
     send(sender, last.clone())?;
 
-    while changes.next().await.is_some() {
-        let Ok(objects) = manager.get_managed_objects().await else {
-            continue;
-        };
+    while let Some(closed) = next_batch(&mut changes).await {
+        if let Ok(objects) = manager.get_managed_objects().await {
+            let current = state(&objects);
+            if current != last {
+                last = current;
+                send(sender, last.clone())?;
+            }
+        }
 
-        let current = state(&objects);
-        if current != last {
-            last = current;
-            send(sender, last.clone())?;
+        if closed {
+            break;
         }
     }
 
@@ -323,5 +357,50 @@ mod tests {
         sort_devices(&mut devices);
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["Mouse", "apple", "zebra"]);
+    }
+
+    #[test]
+    fn watch_rules_filter_properties_changed_to_device_and_adapter() {
+        let rules: Vec<String> = watch_rules()
+            .expect("valid rules")
+            .into_iter()
+            .map(|r| r.to_string())
+            .collect();
+
+        assert_eq!(rules.len(), 3);
+        assert!(
+            rules[0].contains("arg0='org.bluez.Device1'"),
+            "unexpected device rule: {}",
+            rules[0]
+        );
+        assert!(
+            rules[1].contains("arg0='org.bluez.Adapter1'"),
+            "unexpected adapter rule: {}",
+            rules[1]
+        );
+        assert!(
+            rules[2].contains("interface='org.freedesktop.DBus.ObjectManager'"),
+            "unexpected object manager rule: {}",
+            rules[2]
+        );
+    }
+
+    #[test]
+    fn next_batch_coalesces_queued_signals_and_reports_close() {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        for i in 0..100 {
+            tx.unbounded_send(i).expect("send succeeds");
+        }
+
+        let closed = futures::executor::block_on(next_batch(&mut rx));
+        assert_eq!(closed, Some(false));
+        assert!(rx.next().now_or_never().is_none(), "queue should be empty");
+
+        tx.unbounded_send(101).expect("send succeeds");
+        drop(tx);
+
+        let closed = futures::executor::block_on(next_batch(&mut rx));
+        assert_eq!(closed, Some(true));
+        assert_eq!(futures::executor::block_on(next_batch(&mut rx)), None);
     }
 }

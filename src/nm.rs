@@ -1,8 +1,8 @@
 //! The primary network connection and VPN state from `NetworkManager`.
 
 use color_eyre::eyre::{Result, eyre};
-use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
+use futures::{FutureExt, StreamExt, stream};
 use std::collections::HashMap;
 use zbus::message::Type;
 use zbus::proxy::CacheProperties;
@@ -230,31 +230,74 @@ async fn read(connection: &Connection) -> Result<Network> {
     })
 }
 
+const WATCHED_INTERFACES: &[&str] = &[
+    "org.freedesktop.NetworkManager",
+    "org.freedesktop.NetworkManager.Connection.Active",
+    "org.freedesktop.NetworkManager.Device.Wireless",
+    "org.freedesktop.NetworkManager.AccessPoint",
+];
+
+fn watch_rules() -> Result<Vec<MatchRule<'static>>> {
+    WATCHED_INTERFACES
+        .iter()
+        .map(|interface| {
+            Ok(MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender(SERVICE)
+                .interface("org.freedesktop.DBus.Properties")
+                .member("PropertiesChanged")
+                .path_namespace("/org/freedesktop/NetworkManager")
+                .arg(0, *interface)
+                .build()?)
+        })
+        .collect()
+}
+
+/// Waits for a signal and drains any others already queued.
+/// Returns `Some(true)` if the stream closed while draining, `None` if it was already closed.
+async fn next_batch<S: StreamExt + Unpin>(stream: &mut S) -> Option<bool> {
+    stream.next().await?;
+    let mut closed = false;
+    while let Some(item) = stream.next().now_or_never() {
+        if item.is_none() {
+            closed = true;
+            break;
+        }
+    }
+    Some(closed)
+}
+
 /// Sends the network state now and after every change `NetworkManager`
 /// announces. A failed re-read (e.g. a connection vanishing mid-read) keeps
 /// the last state.
 pub async fn watch_network(sender: &UnboundedSender<Option<Network>>) -> Result<()> {
-    let connection = Connection::system().await?;
+    // Keep signal streams and method calls on separate connections so a burst
+    // filling the stream queue cannot stall the socket reader and deadlock
+    // replies to `read()`.
+    let signals = Connection::system().await?;
+    let queries = Connection::system().await?;
 
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender(SERVICE)
-        .interface("org.freedesktop.DBus.Properties")
-        .member("PropertiesChanged")
-        .path_namespace("/org/freedesktop/NetworkManager")
-        .build()?;
-    let mut changes = MessageStream::for_match_rule(rule, &connection, None).await?;
+    let rules = watch_rules()?;
+    let mut streams = Vec::with_capacity(rules.len());
+    for rule in rules {
+        streams.push(MessageStream::for_match_rule(rule, &signals, None).await?);
+    }
+    let mut changes = stream::select_all(streams);
 
-    let mut last = read(&connection).await.ok();
+    let mut last = read(&queries).await.ok();
     send(sender, last.clone())?;
 
-    while changes.next().await.is_some() {
-        if let Ok(network) = read(&connection).await {
+    while let Some(closed) = next_batch(&mut changes).await {
+        if let Ok(network) = read(&queries).await {
             let network = Some(network);
             if network != last {
                 last = network;
                 send(sender, last.clone())?;
             }
+        }
+
+        if closed {
+            break;
         }
     }
 
@@ -565,5 +608,45 @@ mod tests {
         let names: Vec<&str> = networks.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["Current", "Strong", "Weak"]);
         assert!(networks[0].active);
+    }
+
+    #[test]
+    fn watch_rules_filter_to_watched_interfaces() {
+        let rules: Vec<String> = watch_rules()
+            .expect("valid rules")
+            .into_iter()
+            .map(|r| r.to_string())
+            .collect();
+
+        assert_eq!(rules.len(), WATCHED_INTERFACES.len());
+        for (rule, interface) in rules.iter().zip(WATCHED_INTERFACES) {
+            assert!(
+                rule.contains(&format!("arg0='{interface}'")),
+                "missing interface filter {interface} in rule: {rule}"
+            );
+            assert!(
+                rule.contains("path_namespace='/org/freedesktop/NetworkManager'"),
+                "missing path_namespace in rule: {rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_batch_coalesces_queued_signals_and_reports_close() {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        for i in 0..100 {
+            tx.unbounded_send(i).expect("send succeeds");
+        }
+
+        let closed = futures::executor::block_on(next_batch(&mut rx));
+        assert_eq!(closed, Some(false));
+        assert!(rx.next().now_or_never().is_none(), "queue should be empty");
+
+        tx.unbounded_send(101).expect("send succeeds");
+        drop(tx);
+
+        let closed = futures::executor::block_on(next_batch(&mut rx));
+        assert_eq!(closed, Some(true));
+        assert_eq!(futures::executor::block_on(next_batch(&mut rx)), None);
     }
 }
